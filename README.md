@@ -1,9 +1,9 @@
 # `txthighlight`
 
-A tiny local web app for annotating **UTF-8 text files** and **raster images**
-in the browser. Source files are never modified: annotations live beside them in
-typed JSON sidecars, or kept in memory under `--no-sidecar` (existing sidecars
-are still read, never written).
+A tiny web app for annotating **UTF-8 text files** and **raster images** in the
+browser. It serves local files or files on an SSH server over SFTP. Annotations
+live beside their source files in typed JSON sidecars, or in memory under
+`--no-sidecar`.
 
 - **Text:** select text to highlight it, attach or edit comments, remove
   highlights.
@@ -12,11 +12,11 @@ are still read, never written).
   modify, undo, redo, zoom and pan.
 - **Files:** streamed downloads with HTTP Range support (resumable with
   `curl -C -`), and streamed multi-file uploads from any directory page. Large
-  files never have to fit in memory on either side.
+  files are streamed from local disk or over SFTP.
 
-The server is one `main.cpp`, the pages are inlined from `assets/`, the C++
-libraries are vendored header-only under `vendor/`, and image codecs come from
-the system. `./build.sh` calls the C++20 compiler directly — no build system.
+The server implementation lives in `main.cpp` and inlines the pages from `assets/`.
+Header-only C++ libraries are in `vendor/`. The image codecs and libssh are
+system libraries. `./build.sh` calls the C++20 compiler directly.
 
 ## Build
 
@@ -31,27 +31,29 @@ the system. `./build.sh` calls the C++20 compiler directly — no build system.
 
 - A **C++20** compiler: GCC 14+, Clang 17+, or Apple Clang 15+. Set `CXX` to
   override the default `c++`.
+- **pkg-config** and **libssh 0.11+**. This version uses the server's POSIX
+  rename extension for atomic replacement over SFTP.
 - Image codecs: **libpng**, **libjpeg**, **libwebp**, **giflib**.
 
 ```bash
 # Debian / Ubuntu
-sudo apt install libpng-dev libjpeg-dev libwebp-dev libgif-dev
+sudo apt install pkg-config libssh-dev libpng-dev libjpeg-dev libwebp-dev libgif-dev
 # macOS
-brew install libpng jpeg-turbo webp giflib
+brew install pkg-config libssh libpng jpeg-turbo webp giflib
 # Fedora / RHEL
-sudo dnf install libpng-devel libjpeg-turbo-devel libwebp-devel giflib-devel
+sudo dnf install pkgconf-pkg-config libssh-devel libpng-devel libjpeg-turbo-devel libwebp-devel giflib-devel
 # Arch
-sudo pacman -S libpng libjpeg-turbo libwebp giflib
+sudo pacman -S pkgconf libssh libpng libjpeg-turbo libwebp giflib
 # FreeBSD
-sudo pkg install png jpeg-turbo webp giflib
+sudo pkg install pkgconf libssh png jpeg-turbo webp giflib
 # Termux
-pkg install libpng libjpeg-turbo libwebp giflib
+pkg install pkg-config libssh libpng libjpeg-turbo libwebp giflib
 ```
 
 `./build.sh` is POSIX `sh` with unified flags on every Unix: `${CXX:-c++}
 -std=c++20 -Wall -Wextra -Ivendor`, `-O2 -DNDEBUG` for release (or `-O0 -g
 -fsanitize=address,undefined` for `--debug`), linking
-`-pthread -lpng -ljpeg -lwebp -lgif`. No probing, no `-L` flags. UUIDs come
+`-pthread -lpng -ljpeg -lwebp -lgif` and the libssh flags from `pkg-config`. UUIDs come
 from `stduuid`'s pure-C++ generator, so no system UUID library is needed.
 
 ## Usage
@@ -66,13 +68,43 @@ txthighlight --no-sidecar ./notes         # read sidecars, keep changes in memor
 
 | Option | Meaning |
 |---|---|
-| `PATH` | UTF-8 text file, raster image (`png`, `jpg`/`jpeg`, `webp`, `gif`), or directory to serve (default: `.`). |
+| `PATH` | Relative or absolute path to a file or directory on the local or SSH host (default: `.`). Relative paths start in the local working directory or the SSH login directory. |
 | `--host HOST` | Interface to bind (default: `localhost`). |
 | `--port PORT` | TCP port (default: `8000`). |
 | `--no-sidecar` | Read existing `<file>.json` sidecars but never write them; new annotations last for the server's lifetime. |
 
-Open the printed URL. A file path downloads the file; `/annotate?path=...`
-opens its annotation UI; a directory renders a listing with Download links.
+Open the printed URL. The directory listing has one **Open** link to each
+original file; select its filename to open the annotation view.
+
+### Serve files over SSH
+
+```bash
+txthighlight --ssh-host files.example.com --ssh-username alice \
+  --ssh-ed25519-key "$HOME/.ssh/id_ed25519" project/notes
+txthighlight --ssh-host files.example.com --ssh-username alice \
+  --ssh-password "$SSH_PASSWORD" /srv/notes
+txthighlight --ssh-host files.example.com --ssh-port 2222 \
+  --ssh-rsa-key "$HOME/.ssh/id_rsa"
+```
+
+| Option | Meaning |
+|---|---|
+| `--ssh-host HOST` | SSH server to connect to. Selects SFTP storage. |
+| `--ssh-port PORT` | SSH server port (default: `22`). |
+| `--ssh-username USER` | SSH login username (default: local username). |
+| `--ssh-password PASSWORD` | Authenticate with a password. |
+| `--ssh-ed25519-key PATH` | Authenticate with an unencrypted Ed25519 private key. |
+| `--ssh-rsa-key PATH` | Authenticate with an unencrypted RSA private key. |
+
+With `--ssh-host`, supply exactly one of `--ssh-password`, `--ssh-ed25519-key`,
+or `--ssh-rsa-key`. The connection accepts the server's host key without
+consulting known-hosts files. Omitting `PATH` serves the SSH login directory.
+A single file opens its annotation view and its parent directory is served at
+`/`.
+
+Uploads, directory creation, and writable sidecars use the SSH account's
+permissions. Replacing an existing file atomically requires a server that
+supports POSIX rename over SFTP, such as OpenSSH or `sshserve-cpp`.
 
 ## Pages
 
@@ -80,7 +112,7 @@ Three HTML pages, each embedding **only** the API reference it needs:
 
 | Page | Route | Documents |
 |---|---|---|
-| Directory listing | `/`, `/subdir/` | listing, download, annotation-view routes |
+| Directory listing | `/`, `/subdir/` | listing, file, upload, directory creation, and annotation-view routes |
 | Text annotation | `/annotate?path=%2Fnotes.txt` | `/api/annotations/text` |
 | Image annotation | `/annotate?path=%2Fphoto.png` | `/api/annotations/image` |
 
@@ -109,13 +141,15 @@ persisted, and the tool switches back to **Select** — one drag, one shape.
 
 **Conventions.** The base URL is the page's origin. Paths are relative to the
 served root and URL-encoded in the `path` parameter (`/notes.txt` →
-`%2Fnotes.txt`); a missing `path` means `/`. Paths containing `..`, and symlinks
-leading outside the root, are rejected.
+`%2Fnotes.txt`). A missing `path` means `/`. An HTTP path cannot contain a
+`..` segment. Symlinks are followed, including links to destinations outside
+the served root.
 
 **Errors.** `{"error": "message"}` with `400` (bad JSON, action, field, or file
 kind; unreadable sidecar; malformed multipart upload or upload filename),
-`404` (missing path), `416` (unsatisfiable `Range`), `500` (filesystem failure),
-and `501` for methods other than `GET`/`HEAD`/`POST`.
+`404` (missing path), `405` (MKCOL target already exists), `409` (MKCOL parent
+is missing), `415` (nonempty MKCOL body), `416` (unsatisfiable `Range`), or
+`500` (filesystem failure).
 
 **Responses.** Every annotation `GET`/`POST` returns the whole document as
 `{"kind": "text"|"image", "annotations": [...]}`; ids are always generated by
@@ -129,14 +163,15 @@ target directory.
 
 | Method | Endpoint | Purpose |
 |---|---|---|
-| `GET`, `HEAD` | `/`, `/subdir/` | HTML listing; rows link to `/annotate?path=...` and to a download. |
-| `GET`, `HEAD` | `/notes.txt`, `/photo.png` | Download the original file, unchanged. Supports Range requests. |
+| `GET`, `HEAD` | `/`, `/subdir/` | HTML listing with annotation links and an Open link for each file. |
+| `GET`, `HEAD` | `/notes.txt`, `/photo.png` | Stream the original file, unchanged. Supports Range requests. |
 | `POST` | `/subdir/` | Upload files as `multipart/form-data`; each file part is streamed to disk. |
+| `MKCOL` | `/subdir/new-folder/` | Create one directory. The parent must already exist. Sends `201 Created`. |
 | `GET` | `/annotate?path=%2Fnotes.txt` | Annotation UI for that file. |
 
 ### Resumable downloads
 
-Downloads are streamed from disk with `Accept-Ranges: bytes`. A `Range`
+Downloads are streamed from local or SSH storage with `Accept-Ranges: bytes`. A `Range`
 request returns `206 Partial Content` and `Content-Range`; an unsatisfiable
 range returns `416` with `Content-Range: bytes */<size>`.
 
@@ -164,6 +199,15 @@ curl -X POST \
 
 The directory page carries the same form with `<input type="file" multiple>`,
 and redirects back to the refreshed listing after the upload.
+
+### Create a directory
+
+Send `MKCOL` with an empty body to the new directory path. A successful
+response includes a `Location` header pointing to the new directory.
+
+```bash
+curl -i -X MKCOL 'http://127.0.0.1:8000/subdir/new-folder/'
+```
 
 ### Text annotations — `/api/annotations/text?path=%2Fnotes.txt`
 
@@ -250,7 +294,7 @@ curl -X POST 'http://127.0.0.1:8000/api/annotations/image?path=%2Fphoto.png' \
 
 Each source file gets a sibling `<source>.json` holding exactly the JSON above.
 
-- Written atomically (`<source>.json.tmp` then `rename`).
+- Written to a hidden sibling file and renamed atomically.
 - Bound to the file name, so moving a directory keeps the pairs together.
 - A sidecar of the wrong `kind`, or with a malformed schema, fails with `400`.
 - Hand-editable: an entry may leave `id` out, and the server adds one on the
@@ -306,7 +350,7 @@ Vendored header-only C++, licences kept verbatim in `vendor/licenses/`:
 | [stduuid](https://github.com/mariusbancila/stduuid) | 1.2.3 | MIT | UUID v4, pure C++ |
 | [utfcpp](https://github.com/nemtrif/utfcpp) | 5.0.0 | Boost 1.0 | UTF-8 validation and codepoint offsets |
 
-System image libraries:
+System libraries:
 
 | Library | Licence | Used for | `apt` | `brew` |
 |---|---|---|---|---|
@@ -314,15 +358,12 @@ System image libraries:
 | [libjpeg-turbo](https://libjpeg-turbo.org/) | IJG / BSD-3-Clause / zlib | JPEG validation | `libjpeg-dev` | `jpeg-turbo` |
 | [libwebp](https://developers.google.com/speed/webp) | BSD-3-Clause | WebP validation | `libwebp-dev` | `webp` |
 | [giflib](https://giflib.sourceforge.net/) | MIT | GIF validation | `libgif-dev` | `giflib` |
-
-All are permissively licensed and MIT-compatible. Deliberately not dependencies:
-URL encoding, HTML templating, logging, timestamps, filesystem and threading —
-the standard library covers them.
+| [libssh](https://www.libssh.org/) | LGPL-2.1-or-later | SSH authentication and SFTP storage | `libssh-dev` | `libssh` |
 
 ## Layout
 
 ```
-main.cpp                     server and domain logic (one translation unit)
+main.cpp                     server, annotations, and local/SFTP storage
 assets/api_docs.hpp          page-scoped API reference sections and their CSS
 assets/directory_page.hpp    directory listing page
 assets/text_page.hpp         UTF-8 text annotation page

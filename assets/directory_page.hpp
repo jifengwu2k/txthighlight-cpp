@@ -7,9 +7,8 @@ namespace txthighlight::assets {
 
 // A std::format string: {0} is the listed URI path, {1} the served root
 // directory (both HTML-escaped by the caller), {2} zero or more
-// "<li>...</li>\n" rows that are already escaped, {3} the annotated-file
-// summary, {4} the directory API reference, and {5} its CSS. Literal braces are
-// doubled.
+// "<li>...</li>\n" rows that are already escaped, {3} the directory API
+// reference, and {4} its CSS. Literal braces are doubled.
 inline constexpr std::string_view directory_page =
     R"TXTHTML(<!DOCTYPE html>
 <html lang="en">
@@ -171,7 +170,7 @@ ul {{
   color: #55555e;
 }}
 
-.download {{
+.file-action {{
   position: relative;
   z-index: 2;
   flex: 0 0 auto;
@@ -187,40 +186,13 @@ ul {{
   white-space: nowrap;
 }}
 
-.download:hover {{
+.file-action:hover {{
   background: var(--surface);
 }}
 
-.download:focus-visible {{
+.file-action:focus-visible {{
   outline: 2px solid var(--accent);
   outline-offset: 2px;
-}}
-
-/* A direct answer to "which files here are annotated?" */
-.annotation-summary {{
-  margin: 0 0 1rem;
-  padding: 0.625rem 0.75rem;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--surface);
-  font-size: 0.9rem;
-}}
-
-.annotation-summary p {{
-  margin: 0;
-}}
-
-.annotation-summary ul {{
-  margin: 0.375rem 0 0;
-  padding-left: 1.25rem;
-}}
-
-.annotation-summary a {{
-  color: var(--accent);
-}}
-
-.annotation-summary .count {{
-  color: var(--muted);
 }}
 
 /* Multi-file upload; the browser submits one multipart/form-data request. */
@@ -290,7 +262,7 @@ footer p {{
   margin-top: 1.25rem;
 }}
 
-{5}
+{4}
 
 @media (max-width: 40rem) {{
   :root {{
@@ -317,14 +289,12 @@ footer p {{
     <span class="badge badge-dir">directory</span>
     <span class="badge badge-text">UTF-8 text</span>
     <span class="badge badge-image">raster image</span>
-    <span class="badge badge-annotated">annotated &middot; N</span>
+    <span class="badge badge-annotated">has sidecar</span>
     <span class="badge badge-sidecar">.json sidecar</span>
     <span class="badge badge-file">other file</span>
   </nav>
 </header>
 <main>
-<section class="annotation-summary" aria-label="Annotated files">{3}</section>
-<hr>
 <ul>
 {2}</ul>
 <hr>
@@ -339,15 +309,12 @@ to a temporary file and renamed into place when its upload completes.</p>
 </section>
 <hr>
 <footer>
-<p>Open a file to annotate it, or use <strong>Download</strong> to save the
-original (downloads support resuming with HTTP Range requests). Open a
-directory to keep browsing, or upload one or more files above. This page is
-also the entry point for scripts and agents: the API documentation below covers
-browsing, downloading, uploading, and opening annotation views.</p>
+<p>Select a filename to annotate it or use <strong>Open</strong> to access the
+original file.</p>
 </footer>
 <hr>
 <section class="api-docs-wrap">
-{4}
+{3}
 </section>
 </main>
 </body>

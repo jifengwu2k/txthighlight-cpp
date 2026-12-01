@@ -55,9 +55,10 @@ inline constexpr std::string_view directory_api_docs =
 <table>
   <thead><tr><th>Method</th><th>Endpoint</th><th>What it does</th></tr></thead>
   <tbody>
-    <tr><td><code>GET</code>, <code>HEAD</code></td><td><code>/</code>, <code>/subdir/</code></td><td>This listing. Each row links to its annotation view and carries a Download link.</td></tr>
-    <tr><td><code>GET</code>, <code>HEAD</code></td><td><code>/notes.txt</code>, <code>/photo.png</code></td><td>Download the original file, unchanged. Supports HTTP Range requests.</td></tr>
+    <tr><td><code>GET</code>, <code>HEAD</code></td><td><code>/</code>, <code>/subdir/</code></td><td>This listing, with annotation links and an Open link for each file.</td></tr>
+    <tr><td><code>GET</code>, <code>HEAD</code></td><td><code>/notes.txt</code>, <code>/photo.png</code></td><td>Stream the original file, unchanged. Supports HTTP Range requests.</td></tr>
     <tr><td><code>POST</code></td><td><code>/subdir/</code></td><td>Upload one or more files with <code>multipart/form-data</code>; answers <code>303 See Other</code> back to the directory.</td></tr>
+    <tr><td><code>MKCOL</code></td><td><code>/subdir/new-folder/</code></td><td>Create one directory with an empty request body. Answers <code>201 Created</code> with the directory URL in <code>Location</code>.</td></tr>
     <tr><td><code>GET</code></td><td><code>/annotate?path=%2Fnotes.txt</code></td><td>Annotation UI for one file: text or image, chosen from the file's content.</td></tr>
   </tbody>
 </table>
@@ -65,8 +66,8 @@ inline constexpr std::string_view directory_api_docs =
 <pre><code>curl 'http://127.0.0.1:8000/'                       # this listing
 curl -O 'http://127.0.0.1:8000/photo.png'           # original file</code></pre>
 <p class="example-note">
-  A file that is neither UTF-8 text nor a supported raster image still
-  downloads; only its annotation view is unavailable.
+  Every regular file can be fetched directly; annotation views are available for
+  UTF-8 text and supported raster images.
 </p>
 
 <h3>Resumable downloads</h3>
@@ -84,7 +85,7 @@ curl -I 'http://127.0.0.1:8000/large.bin'           # size and range support</co
 <h3>Uploads</h3>
 <p>
   <code>POST</code> to any directory with <code>multipart/form-data</code>.
-  Every part with a filename is streamed straight to disk and renamed into
+  Every part with a filename is streamed to storage and renamed into
   place when complete, so a dropped upload never replaces an existing file with
   a truncated one. Only the final path component of a filename is used.
 </p>
@@ -93,13 +94,18 @@ curl -I 'http://127.0.0.1:8000/large.bin'           # size and range support</co
   -F 'file=@/path/to/document.pdf' \
   'http://127.0.0.1:8000/subdir/'</code></pre>
 
+<h3>Create a directory</h3>
+<p>Send <code>MKCOL</code> to a new path under an existing directory.</p>
+<pre><code>curl -i -X MKCOL 'http://127.0.0.1:8000/subdir/new-folder/'</code></pre>
+
 <h3>Errors</h3>
 <p>
   <code>{"error": "message"}</code> with <code>400</code> for a malformed
   multipart body or invalid upload filename, <code>404</code> for a missing
-  path, <code>416</code> for an unsatisfiable range, <code>500</code> for a
-  filesystem failure, and <code>501</code> for methods other than
-  <code>GET</code>, <code>HEAD</code>, and <code>POST</code>.
+  path, <code>405</code> if the MKCOL target already exists, <code>409</code>
+  if its parent directory is missing, <code>415</code> for a nonempty MKCOL
+  body, <code>416</code> for an unsatisfiable range, and <code>500</code>
+  for a filesystem failure.
 </p>
 </section>)TXTHTML";
 
@@ -113,8 +119,8 @@ inline constexpr std::string_view text_api_docs =
 <p>
   <strong>Base URL</strong> is this origin. Put the file path in the
   <code>path</code> query parameter, URL-encoded: <code>/notes.txt</code>
-  becomes <code>%2Fnotes.txt</code>. Paths containing <code>..</code> and
-  symlinks pointing outside the root are rejected.
+  becomes <code>%2Fnotes.txt</code>. HTTP paths cannot contain a
+  <code>..</code> segment. Symlinks may point outside the served root.
 </p>
 <p class="sidecar-mode"><!-- SIDECAR_MODE --></p>
 

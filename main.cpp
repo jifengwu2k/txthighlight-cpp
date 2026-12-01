@@ -1,28 +1,27 @@
-// txthighlight - a tiny local web app for annotating UTF-8 text files and
-// raster images in the browser.
+// txthighlight - annotate local or remote UTF-8 text files and raster images
+// in the browser.
 //
-// This file is the whole application. Inlined markup lives in assets/ and every
-// third-party C++ package is header-only and vendored under vendor/ (see
-// README.md). Raster formats are validated with the system libpng, libjpeg,
-// libwebp, and giflib.
+// Inlined markup lives in assets/ and header-only dependencies live in vendor/.
+// Raster formats use the system image libraries, and remote paths use libssh.
 
-#include <algorithm>
-#include <array>
 #include <cctype>
-#include <chrono>
+#include <cerrno>
 #include <cmath>
 #include <csetjmp>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
-#include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <deque>
 #include <filesystem>
 #include <format>
-#include <fstream>
 #include <iostream>
-#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -30,6 +29,7 @@
 #include <random>
 #include <ranges>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -39,21 +39,28 @@
 #include <variant>
 #include <vector>
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <gif_lib.h>
 #include <jpeglib.h>
+#include <libssh/libssh.h>
+#include <libssh/sftp.h>
 #include <png.h>
 #include <webp/decode.h>
 
 #include "CLI11.hpp"
+#include "httplib.h"
+#include "json.hpp"
+#include "utf8cpp/utf8.h"
+#include "uuid.h"
+
 #include "assets/api_docs.hpp"
 #include "assets/directory_page.hpp"
 #include "assets/error_page.hpp"
 #include "assets/image_page.hpp"
 #include "assets/text_page.hpp"
-#include "httplib.h"
-#include "json.hpp"
-#include "utf8cpp/utf8.h"
-#include "uuid.h"
 
 namespace fs = std::filesystem;
 namespace assets = txthighlight::assets;
@@ -66,9 +73,13 @@ namespace {
 // ---------------------------------------------------------------------------
 
 constexpr int http_ok = 200;
+constexpr int http_created = 201;
 constexpr int http_see_other = 303;
 constexpr int http_bad_request = 400;
 constexpr int http_not_found = 404;
+constexpr int http_method_not_allowed = 405;
+constexpr int http_conflict = 409;
+constexpr int http_unsupported_media_type = 415;
 constexpr int http_range_not_satisfiable = 416;
 constexpr int http_internal_server_error = 500;
 
@@ -76,20 +87,21 @@ constexpr const char *server_version = "TextHighlighter/1.2";
 
 constexpr std::string_view text_annotations_route = "/api/annotations/text";
 constexpr std::string_view image_annotations_route = "/api/annotations/image";
+constexpr std::string_view annotate_route = "/annotate";
 
-// Downloads are streamed through a provider, so this is the most that is ever
-// held in memory for one connection.
-constexpr std::size_t download_chunk_bytes = 256 * 1024;
+// Downloads are streamed through a provider in 4 MiB buffers while keeping up
+// to 32 asynchronous SFTP read requests (at most 64 KiB each) in flight.
+constexpr std::size_t download_chunk_bytes = 4 * 1024 * 1024;
+constexpr std::size_t sftp_read_chunk_bytes = 64 * 1024;
+constexpr std::size_t sftp_pipeline_depth = 32;
 
 // Annotation documents are small. The server accepts uploads of any size, so
 // this limit is enforced only for the JSON request bodies of the annotation
 // API.
 constexpr std::size_t max_json_body_bytes = 8 * 1024 * 1024;
 
-// An in-progress upload is written to a hidden file next to its destination
-// and renamed atomically when the part ends. The directory listing hides files
-// carrying this prefix so a concurrent browser never sees half a file.
-constexpr std::string_view upload_temporary_prefix = ".txthighlight-upload-";
+// Pending uploads and sidecars are hidden until their atomic rename.
+constexpr std::string_view temporary_file_prefix = ".txthighlight-upload-";
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -99,13 +111,13 @@ constexpr std::string_view upload_temporary_prefix = ".txthighlight-upload-";
 // ---------------------------------------------------------------------------
 
 class HttpError : public std::runtime_error {
-  public:
+public:
     HttpError(int status, std::string message)
         : std::runtime_error(std::move(message)), status_(status) {}
 
     [[nodiscard]] int status() const noexcept { return status_; }
 
-  private:
+private:
     int status_;
 };
 
@@ -133,21 +145,36 @@ std::string html_escape(std::string_view input) {
     escaped.reserve(input.size());
     for (const char character : input) {
         switch (character) {
-        case '&': escaped += "&amp;"; break;
-        case '<': escaped += "&lt;"; break;
-        case '>': escaped += "&gt;"; break;
-        case '"': escaped += "&quot;"; break;
-        case '\'': escaped += "&#x27;"; break;
-        default: escaped.push_back(character); break;
+        case '&':
+            escaped += "&amp;";
+            break;
+        case '<':
+            escaped += "&lt;";
+            break;
+        case '>':
+            escaped += "&gt;";
+            break;
+        case '"':
+            escaped += "&quot;";
+            break;
+        case '\'':
+            escaped += "&#x27;";
+            break;
+        default:
+            escaped.push_back(character);
+            break;
         }
     }
     return escaped;
 }
 
 std::optional<unsigned> hex_value(char character) {
-    if (character >= '0' && character <= '9') return static_cast<unsigned>(character - '0');
-    if (character >= 'a' && character <= 'f') return static_cast<unsigned>(character - 'a') + 10U;
-    if (character >= 'A' && character <= 'F') return static_cast<unsigned>(character - 'A') + 10U;
+    if (character >= '0' && character <= '9')
+        return static_cast<unsigned>(character - '0');
+    if (character >= 'a' && character <= 'f')
+        return static_cast<unsigned>(character - 'a') + 10U;
+    if (character >= 'A' && character <= 'F')
+        return static_cast<unsigned>(character - 'A') + 10U;
     return std::nullopt;
 }
 
@@ -209,84 +236,69 @@ struct RequestTarget {
 
 RequestTarget split_request_target(std::string_view target) {
     const auto question_mark = target.find('?');
-    if (question_mark == std::string_view::npos) return {std::string(target), {}};
+    if (question_mark == std::string_view::npos)
+        return {std::string(target), {}};
     return {std::string(target.substr(0, question_mark)),
             std::string(target.substr(question_mark + 1))};
 }
 
-// Percent-decodes each segment separately, so an encoded slash inside a file
-// name stays inside that segment. Empty segments are dropped.
-std::vector<std::string> uri_path_components(std::string_view raw_path) {
+// A URL can name a symlink, but each decoded segment must be a single name.
+std::optional<std::vector<std::string>> uri_path_components(const std::string_view &raw_path) {
+    if (!raw_path.starts_with('/'))
+        return std::nullopt;
+
     std::vector<std::string> components;
-    for (auto &segment : split(raw_path, '/')) {
-        if (segment.empty()) continue;
-        components.push_back(percent_decode(segment));
+    for (const auto &segment : split(raw_path, '/')) {
+        if (segment.empty())
+            continue;
+        auto component = percent_decode(segment);
+        if (component == ".." || component.find('/') != std::string::npos ||
+            component.find('\0') != std::string::npos) {
+            return std::nullopt;
+        }
+        if (component != ".")
+            components.push_back(std::move(component));
     }
     return components;
 }
 
 std::string uri_path_from_components(const std::vector<std::string> &components,
                                      bool force_directory = false) {
-    if (components.empty()) return "/";
+    if (components.empty())
+        return "/";
     std::string path;
     for (const auto &component : components) {
         path.push_back('/');
         path += percent_encode(component);
     }
-    if (force_directory && path.back() != '/') path.push_back('/');
+    if (force_directory && path.back() != '/')
+        path.push_back('/');
     return path;
 }
 
-// The inverse of AppState::filesystem_path_from_uri_path(), used when a
-// handler redirects back to a directory it resolved itself.
-std::string uri_path_from_filesystem_path(const fs::path &root, const fs::path &path) {
-    const auto relative = path.lexically_relative(root);
-    if (relative.empty() || relative == ".") return "/";
-
-    std::vector<std::string> components;
-    for (const auto &component : relative) components.push_back(component.string());
-    return uri_path_from_components(components, true);
-}
-
 // A blank query value means "no path", so "?path=" behaves like no path.
-std::optional<std::string> first_query_value(std::string_view raw_query,
-                                             std::string_view name) {
+std::optional<std::string> first_query_value(std::string_view raw_query, std::string_view name) {
     for (const auto &pair : split(raw_query, '&')) {
         const auto equals = pair.find('=');
-        if (equals == std::string::npos) continue;
-        if (percent_decode(std::string_view(pair).substr(0, equals), true) != name) continue;
+        if (equals == std::string::npos)
+            continue;
+        if (percent_decode(std::string_view(pair).substr(0, equals), true) != name)
+            continue;
         auto value = percent_decode(std::string_view(pair).substr(equals + 1), true);
-        if (!value.empty()) return value;
+        if (!value.empty())
+            return value;
     }
     return std::nullopt;
 }
 
 std::string_view strip(std::string_view text) {
     constexpr auto is_space = [](char character) {
-        return character == ' ' || character == '\t' || character == '\n' ||
-               character == '\r' || character == '\f' || character == '\v';
+        return character == ' ' || character == '\t' || character == '\n' || character == '\r' ||
+               character == '\f' || character == '\v';
     };
     const auto first = std::ranges::find_if_not(text, is_space);
     const auto last = std::ranges::find_if_not(text | std::views::reverse, is_space).base();
     return first < last ? std::string_view(first, last) : std::string_view{};
-}
-
-// ---------------------------------------------------------------------------
-// Filesystem helpers
-// ---------------------------------------------------------------------------
-
-// Mirrors os.path.realpath: resolves symlinks, tolerates non-existent tails.
-std::optional<fs::path> resolved_path(const fs::path &candidate) {
-    std::error_code error;
-    auto resolved = fs::weakly_canonical(candidate, error);
-    if (error) return std::nullopt;
-    return resolved;
-}
-
-bool is_within(const fs::path &root, const fs::path &candidate) {
-    const auto relative = candidate.lexically_relative(root);
-    if (relative.empty()) return candidate == root;
-    return *relative.begin() != "..";
 }
 
 std::string ascii_lower(std::string text) {
@@ -323,11 +335,11 @@ void from_json(const json &input, Timestamp &timestamp) {
     int hour = 0;
     int minute = 0;
     int second = 0;
-    const bool parsed = std::sscanf(text.c_str(), "%4d-%2d-%2dT%2d:%2d:%2dZ", &year, &month,
-                                    &day, &hour, &minute, &second) == 6;
-    const std::chrono::year_month_day date{
-        std::chrono::year{year}, std::chrono::month{static_cast<unsigned>(month)},
-        std::chrono::day{static_cast<unsigned>(day)}};
+    const bool parsed = std::sscanf(text.c_str(), "%4d-%2d-%2dT%2d:%2d:%2dZ", &year, &month, &day,
+                                    &hour, &minute, &second) == 6;
+    const std::chrono::year_month_day date{std::chrono::year{year},
+                                           std::chrono::month{static_cast<unsigned>(month)},
+                                           std::chrono::day{static_cast<unsigned>(day)}};
     if (!parsed || !date.ok() || hour > 23 || minute > 59 || second > 59) {
         throw BadRequestError("Timestamp must look like 2026-11-18T22:00:00Z: " + input.dump());
     }
@@ -351,47 +363,742 @@ std::string new_uuid() {
 }
 
 // ---------------------------------------------------------------------------
+// SSH connection
+// ---------------------------------------------------------------------------
+
+struct SshOptions {
+    std::string host;
+    unsigned int port;
+    std::optional<std::string> username;
+    std::optional<std::string> password;
+    std::optional<std::string> ed25519_key;
+    std::optional<std::string> rsa_key;
+};
+
+using SessionHandle = std::unique_ptr<ssh_session_struct, decltype(&ssh_free)>;
+using SftpHandle = std::unique_ptr<sftp_session_struct, decltype(&sftp_free)>;
+using KeyHandle = std::unique_ptr<ssh_key_struct, decltype(&ssh_key_free)>;
+using LimitsHandle = std::unique_ptr<sftp_limits_struct, decltype(&sftp_limits_free)>;
+
+void check_ssh(int result, ssh_session session, const std::string_view &operation) {
+    if (result != SSH_OK) {
+        throw std::runtime_error(std::format("{}: {}", operation, ssh_get_error(session)));
+    }
+}
+
+void authenticate_ssh(ssh_session session, const SshOptions &options) {
+    int result;
+    if (options.password) {
+        result = ssh_userauth_password(session, nullptr, options.password->c_str());
+    } else {
+        const auto &path = options.ed25519_key ? *options.ed25519_key : options.rsa_key.value();
+        const auto type = options.ed25519_key ? SSH_KEYTYPE_ED25519 : SSH_KEYTYPE_RSA;
+        ssh_key imported = nullptr;
+        const auto loaded =
+            ssh_pki_import_privkey_file(path.c_str(), nullptr, nullptr, nullptr, &imported);
+        const KeyHandle key(imported, ssh_key_free);
+        if (loaded != SSH_OK || ssh_key_type(key.get()) != type) {
+            throw std::runtime_error("Cannot load an unencrypted SSH key of the requested type: " +
+                                     path);
+        }
+        result = ssh_userauth_publickey(session, nullptr, key.get());
+    }
+
+    if (result != SSH_AUTH_SUCCESS) {
+        throw std::runtime_error(
+            std::format("SSH authentication failed: {}", ssh_get_error(session)));
+    }
+}
+
+class SftpConnection {
+public:
+    explicit SftpConnection(const SshOptions &options)
+        : session_(ssh_new(), ssh_free), sftp_(nullptr, sftp_free), max_read_length_(0), mutex_() {
+        if (!session_)
+            throw std::runtime_error("Cannot allocate SSH session");
+        const auto session = session_.get();
+        const long timeout = 10;
+        const bool read_config = false;
+        const int nodelay = 1;
+        check_ssh(ssh_options_set(session, SSH_OPTIONS_PROCESS_CONFIG, &read_config), session,
+                  "Configure SSH session");
+        // libssh consults both known-hosts files to order host key algorithms during key exchange.
+        check_ssh(ssh_options_set(session, SSH_OPTIONS_KNOWNHOSTS, "/dev/null"), session,
+                  "Disable user SSH known-hosts lookup");
+        check_ssh(ssh_options_set(session, SSH_OPTIONS_GLOBAL_KNOWNHOSTS, "/dev/null"), session,
+                  "Disable system SSH known-hosts lookup");
+        check_ssh(ssh_options_set(session, SSH_OPTIONS_HOST, options.host.c_str()), session,
+                  "Set SSH host");
+        check_ssh(ssh_options_set(session, SSH_OPTIONS_PORT, &options.port), session,
+                  "Set SSH port");
+        check_ssh(ssh_options_set(session, SSH_OPTIONS_TIMEOUT, &timeout), session,
+                  "Set SSH timeout");
+        check_ssh(ssh_options_set(session, SSH_OPTIONS_NODELAY, &nodelay), session,
+                  "Set SSH TCP_NODELAY");
+        if (options.username) {
+            check_ssh(ssh_options_set(session, SSH_OPTIONS_USER, options.username->c_str()),
+                      session, "Set SSH username");
+        }
+        const auto address = std::format("{}:{}", options.host, options.port);
+        check_ssh(ssh_connect(session), session, "Connect to SSH host " + address);
+        authenticate_ssh(session, options);
+        sftp_.reset(sftp_new(session));
+        if (!sftp_)
+            throw std::runtime_error(std::format("Start SFTP: {}", ssh_get_error(session)));
+        check_ssh(sftp_init(sftp_.get()), session, "Initialize SFTP");
+        const LimitsHandle limits(sftp_limits(sftp_.get()), sftp_limits_free);
+        if (!limits || limits->max_read_length == 0) {
+            throw std::runtime_error("Query SFTP transfer limits");
+        }
+        max_read_length_ = static_cast<std::size_t>(
+            std::min<std::uint64_t>(limits->max_read_length, sftp_read_chunk_bytes));
+    }
+
+    SftpConnection(const SftpConnection &) = delete;
+    SftpConnection &operator=(const SftpConnection &) = delete;
+    SftpConnection(SftpConnection &&) = delete;
+    SftpConnection &operator=(SftpConnection &&) = delete;
+
+    ~SftpConnection() {
+        sftp_.reset();
+        if (ssh_is_connected(session_.get()))
+            ssh_disconnect(session_.get());
+    }
+
+    [[nodiscard]] bool connected() const {
+        const std::scoped_lock lock(mutex_);
+        return ssh_is_connected(session_.get()) != 0;
+    }
+
+    [[nodiscard]] std::size_t max_read_length() const noexcept { return max_read_length_; }
+
+    // libssh allows concurrent use of separate sessions. Serialize calls on
+    // this session, including calls made through its open file handles.
+    template <class Operation> decltype(auto) use(Operation &&operation) {
+        const std::scoped_lock lock(mutex_);
+        return std::forward<Operation>(operation)(sftp_.get());
+    }
+
+    [[nodiscard]] std::runtime_error error(sftp_session sftp, const std::string_view &operation,
+                                           const fs::path &path) const {
+        return std::runtime_error(std::format("{} {}: SFTP status {} ({})", operation,
+                                              path.string(), sftp_get_error(sftp),
+                                              ssh_get_error(session_.get())));
+    }
+
+    [[noreturn]] void fail(sftp_session sftp, const std::string_view &operation,
+                           const fs::path &path) const {
+        throw error(sftp, operation, path);
+    }
+
+private:
+    SessionHandle session_;
+    SftpHandle sftp_;
+    std::size_t max_read_length_;
+    mutable std::mutex mutex_;
+};
+
+// ---------------------------------------------------------------------------
+// SFTP filesystem
+// ---------------------------------------------------------------------------
+
+struct DirectoryEntry {
+    fs::path name;
+    fs::file_status status;
+};
+
+struct FileInfo {
+    fs::file_status status;
+    std::optional<std::uint64_t> size;
+};
+
+struct PendingSftpRead {
+    sftp_aio handle;
+    std::size_t offset;
+    std::size_t length;
+};
+
+using SftpAttributes = std::unique_ptr<sftp_attributes_struct, decltype(&sftp_attributes_free)>;
+
+bool sftp_path_missing(sftp_session sftp) {
+    const auto error = sftp_get_error(sftp);
+    return error == SSH_FX_NO_SUCH_FILE || error == SSH_FX_NO_SUCH_PATH;
+}
+
+fs::file_status sftp_file_status(const sftp_attributes_struct &attributes) {
+    if (attributes.flags & SSH_FILEXFER_ATTR_PERMISSIONS) {
+        const auto mode = attributes.permissions;
+        const auto permissions = static_cast<fs::perms>(mode & 07777);
+        if (S_ISREG(mode))
+            return fs::file_status(fs::file_type::regular, permissions);
+        if (S_ISDIR(mode))
+            return fs::file_status(fs::file_type::directory, permissions);
+        if (S_ISLNK(mode))
+            return fs::file_status(fs::file_type::symlink, permissions);
+        return fs::file_status(fs::file_type::unknown, permissions);
+    }
+    switch (attributes.type) {
+    case SSH_FILEXFER_TYPE_REGULAR:
+        return fs::file_status(fs::file_type::regular);
+    case SSH_FILEXFER_TYPE_DIRECTORY:
+        return fs::file_status(fs::file_type::directory);
+    case SSH_FILEXFER_TYPE_SYMLINK:
+        return fs::file_status(fs::file_type::symlink);
+    default:
+        return fs::file_status(fs::file_type::unknown);
+    }
+}
+
+class SftpFile {
+public:
+    SftpFile(const std::shared_ptr<SftpConnection> &connection, const fs::path &path, int flags)
+        : connection_(connection), path_(path), file_(connection_->use([&](sftp_session sftp) {
+              const auto file = sftp_open(sftp, path_.c_str(), flags, 0666);
+              if (!file)
+                  connection_->fail(sftp, "Open", path_);
+              return file;
+          })) {}
+
+    SftpFile(const SftpFile &) = delete;
+    SftpFile &operator=(const SftpFile &) = delete;
+    SftpFile(SftpFile &&other) noexcept
+        : connection_(std::move(other.connection_)), path_(std::move(other.path_)),
+          file_(std::exchange(other.file_, nullptr)) {}
+    SftpFile &operator=(SftpFile &&) = delete;
+
+    ~SftpFile() {
+        if (file_)
+            connection_->use([this](sftp_session) { sftp_close(file_); });
+    }
+
+    [[nodiscard]] std::uint64_t size() const {
+        return connection_->use([this](sftp_session sftp) {
+            const SftpAttributes attributes(sftp_fstat(file_), sftp_attributes_free);
+            if (!attributes)
+                connection_->fail(sftp, "Get file size for", path_);
+            if (!fs::is_regular_file(sftp_file_status(*attributes)) ||
+                !(attributes->flags & SSH_FILEXFER_ATTR_SIZE)) {
+                throw std::runtime_error("Cannot get size of regular file: " + path_.string());
+            }
+            return attributes->size;
+        });
+    }
+
+    std::size_t read(std::uint64_t offset, const std::span<char> &buffer) {
+        if (buffer.empty())
+            return 0;
+        return connection_->use([&](sftp_session sftp) {
+            if (sftp_seek64(file_, offset) != SSH_OK)
+                connection_->fail(sftp, "Seek", path_);
+
+            const auto max_chunk = connection_->max_read_length();
+            std::deque<PendingSftpRead> pending;
+            std::size_t queued = 0;
+            std::size_t total = 0;
+            bool continuous = true;
+            bool failed = false;
+
+            const auto fill_pipeline = [&] {
+                while (!failed && continuous && pending.size() < sftp_pipeline_depth &&
+                       queued < buffer.size()) {
+                    const auto chunk = std::min(buffer.size() - queued, max_chunk);
+                    sftp_aio aio = nullptr;
+                    const auto requested = sftp_aio_begin_read(file_, chunk, &aio);
+                    if (requested <= 0) {
+                        failed = true;
+                        break;
+                    }
+                    const auto length = static_cast<std::size_t>(requested);
+                    pending.push_back(PendingSftpRead{aio, queued, length});
+                    queued += length;
+                }
+            };
+
+            fill_pipeline();
+            while (!pending.empty()) {
+                auto request = pending.front();
+                pending.pop_front();
+                if (failed && ssh_is_connected(sftp->session) == 0) {
+                    sftp_aio_free(request.handle);
+                    continue;
+                }
+                const auto count = sftp_aio_wait_read(
+                    &request.handle, buffer.data() + request.offset, request.length);
+                if (count < 0) {
+                    failed = true;
+                    continue;
+                }
+                const auto received = static_cast<std::size_t>(count);
+                if (continuous) {
+                    total += received;
+                    if (received < request.length)
+                        continuous = false;
+                }
+                fill_pipeline();
+            }
+            if (failed)
+                connection_->fail(sftp, "Read", path_);
+            return total;
+        });
+    }
+
+    std::size_t write(const std::string_view &bytes) {
+        return connection_->use([&](sftp_session sftp) {
+            const auto count = sftp_write(file_, bytes.data(), bytes.size());
+            if (count <= 0)
+                connection_->fail(sftp, "Write", path_);
+            return static_cast<std::size_t>(count);
+        });
+    }
+
+    void close() {
+        connection_->use([this](sftp_session sftp) {
+            if (sftp_close(std::exchange(file_, nullptr)) != SSH_OK) {
+                connection_->fail(sftp, "Close", path_);
+            }
+        });
+    }
+
+private:
+    std::shared_ptr<SftpConnection> connection_;
+    fs::path path_;
+    sftp_file file_;
+};
+
+class SshFilesystem {
+public:
+    explicit SshFilesystem(const SshOptions &options) : options_(options), mutex_(), connection_() {
+        if (ssh_init() != SSH_OK)
+            throw std::runtime_error("Cannot initialize libssh");
+    }
+
+    SshFilesystem(const SshFilesystem &) = delete;
+    SshFilesystem &operator=(const SshFilesystem &) = delete;
+    SshFilesystem(SshFilesystem &&) = delete;
+    SshFilesystem &operator=(SshFilesystem &&) = delete;
+
+    ~SshFilesystem() {
+        connection_.reset();
+        ssh_finalize();
+    }
+
+    [[nodiscard]] std::optional<fs::path> canonical(const fs::path &path) const {
+        return use([&](SftpConnection &connection, sftp_session sftp) -> std::optional<fs::path> {
+            const std::unique_ptr<char, decltype(&ssh_string_free_char)> resolved(
+                sftp_canonicalize_path(sftp, path.c_str()), ssh_string_free_char);
+            if (resolved)
+                return fs::path(resolved.get());
+            if (sftp_path_missing(sftp))
+                return std::nullopt;
+            connection.fail(sftp, "Resolve", path);
+        });
+    }
+
+    [[nodiscard]] FileInfo stat(const fs::path &path, bool follow) const {
+        return use([&](SftpConnection &connection, sftp_session sftp) {
+            const auto stat_fn = follow ? sftp_stat : sftp_lstat;
+            const SftpAttributes attributes(stat_fn(sftp, path.c_str()), sftp_attributes_free);
+            if (attributes) {
+                const auto file_status = sftp_file_status(*attributes);
+                const auto file_size = (attributes->flags & SSH_FILEXFER_ATTR_SIZE)
+                                           ? std::optional<std::uint64_t>(attributes->size)
+                                           : std::nullopt;
+                return FileInfo{file_status, file_size};
+            }
+            if (sftp_path_missing(sftp))
+                return FileInfo{fs::file_status(fs::file_type::not_found), std::nullopt};
+            connection.fail(sftp, "Stat", path);
+        });
+    }
+
+    [[nodiscard]] std::vector<DirectoryEntry> list(const fs::path &path) const {
+        return use([&](SftpConnection &connection, sftp_session sftp) {
+            std::unique_ptr<sftp_dir_struct, decltype(&sftp_closedir)> directory(
+                sftp_opendir(sftp, path.c_str()), sftp_closedir);
+            if (!directory)
+                connection.fail(sftp, "Open directory", path);
+
+            std::vector<DirectoryEntry> entries;
+            while (const SftpAttributes entry{sftp_readdir(sftp, directory.get()),
+                                              sftp_attributes_free}) {
+                if (!entry->name)
+                    continue;
+                const std::string_view name(entry->name);
+                if (name.empty() || name == "." || name == ".." ||
+                    name.find('/') != std::string_view::npos)
+                    continue;
+                entries.push_back({fs::path(name), sftp_file_status(*entry)});
+            }
+            if (!sftp_dir_eof(directory.get()))
+                connection.fail(sftp, "Read directory", path);
+            if (sftp_closedir(directory.release()) != SSH_OK) {
+                connection.fail(sftp, "Close directory", path);
+            }
+            return entries;
+        });
+    }
+
+    [[nodiscard]] SftpFile open(const fs::path &path, int flags) const {
+        return SftpFile(connection(), path, flags);
+    }
+
+    [[nodiscard]] bool create_directory(const fs::path &path) const {
+        return use([&](SftpConnection &connection, sftp_session sftp) {
+            if (sftp_mkdir(sftp, path.c_str(), 0777) == SSH_OK)
+                return true;
+            if (sftp_get_error(sftp) == SSH_FX_FILE_ALREADY_EXISTS)
+                return false;
+
+            // SFTP v3 servers can report an existing name as a generic failure.
+            const auto failure = connection.error(sftp, "Create directory", path);
+            const SftpAttributes existing(sftp_lstat(sftp, path.c_str()), sftp_attributes_free);
+            if (existing)
+                return false;
+            throw failure;
+        });
+    }
+
+    void rename(const fs::path &source, const fs::path &destination) const {
+        use([&](SftpConnection &connection, sftp_session sftp) {
+            // libssh uses posix-rename@openssh.com when the server offers it.
+            if (sftp_rename(sftp, source.c_str(), destination.c_str()) != SSH_OK) {
+                connection.fail(sftp, "Replace", destination);
+            }
+        });
+    }
+
+    void permissions(const fs::path &path, fs::perms mode) const {
+        use([&](SftpConnection &connection, sftp_session sftp) {
+            if (sftp_chmod(sftp, path.c_str(), static_cast<mode_t>(mode)) != SSH_OK) {
+                connection.fail(sftp, "Set permissions on", path);
+            }
+        });
+    }
+
+    void remove(const fs::path &path) const {
+        use([&](SftpConnection &connection, sftp_session sftp) {
+            if (sftp_unlink(sftp, path.c_str()) != SSH_OK && !sftp_path_missing(sftp)) {
+                connection.fail(sftp, "Remove", path);
+            }
+        });
+    }
+
+private:
+    [[nodiscard]] std::shared_ptr<SftpConnection> connection() const {
+        const std::scoped_lock lock(mutex_);
+        if (!connection_ || !connection_->connected()) {
+            connection_ = std::make_shared<SftpConnection>(options_);
+        }
+        return connection_;
+    }
+
+    template <class Operation>
+    auto use(Operation &&operation) const
+        -> decltype(operation(std::declval<SftpConnection &>(), nullptr)) {
+        const auto current = connection();
+        return current->use([&](sftp_session sftp) { return operation(*current, sftp); });
+    }
+
+    SshOptions options_;
+    mutable std::mutex mutex_;
+    mutable std::shared_ptr<SftpConnection> connection_;
+};
+
+// ---------------------------------------------------------------------------
+// Local file I/O
+// ---------------------------------------------------------------------------
+
+class LocalFile {
+public:
+    LocalFile(const fs::path &path, int flags)
+        : path_(path), descriptor_(open_file(path_, flags)) {}
+
+    LocalFile(const LocalFile &) = delete;
+    LocalFile &operator=(const LocalFile &) = delete;
+    LocalFile(LocalFile &&other) noexcept
+        : path_(std::move(other.path_)), descriptor_(std::exchange(other.descriptor_, -1)) {}
+    LocalFile &operator=(LocalFile &&) = delete;
+
+    ~LocalFile() {
+        if (descriptor_ >= 0)
+            ::close(descriptor_);
+    }
+
+    [[nodiscard]] std::uint64_t size() const {
+        struct stat status{};
+        if (fstat(descriptor_, &status) < 0)
+            fail("Get file size for");
+        if (!S_ISREG(status.st_mode)) {
+            throw std::runtime_error("Cannot get size of regular file: " + path_.string());
+        }
+        return static_cast<std::uint64_t>(status.st_size);
+    }
+
+    std::size_t read(std::uint64_t offset, const std::span<char> &buffer) {
+        ssize_t count;
+        do {
+            count = pread(descriptor_, buffer.data(), buffer.size(), static_cast<off_t>(offset));
+        } while (count < 0 && errno == EINTR);
+        if (count < 0)
+            fail("Read");
+        return static_cast<std::size_t>(count);
+    }
+
+    std::size_t write(const std::string_view &bytes) {
+        ssize_t count;
+        do {
+            count = ::write(descriptor_, bytes.data(), bytes.size());
+        } while (count < 0 && errno == EINTR);
+        if (count < 0)
+            fail("Write");
+        if (count == 0)
+            throw std::runtime_error("Cannot write file: " + path_.string());
+        return static_cast<std::size_t>(count);
+    }
+
+    void close() {
+        if (::close(std::exchange(descriptor_, -1)) < 0)
+            fail("Close");
+    }
+
+private:
+    static int open_file(const fs::path &path, int flags) {
+        int descriptor;
+        do {
+            descriptor = ::open(path.c_str(), flags | O_CLOEXEC | O_NONBLOCK, 0666);
+        } while (descriptor < 0 && errno == EINTR);
+        if (descriptor < 0) {
+            const std::error_code error(errno, std::generic_category());
+            throw fs::filesystem_error("Open", path, error);
+        }
+        return descriptor;
+    }
+
+    [[noreturn]] void fail(const char *operation) const {
+        const std::error_code error(errno, std::generic_category());
+        throw fs::filesystem_error(operation, path_, error);
+    }
+
+    fs::path path_;
+    int descriptor_;
+};
+
+bool local_path_missing(const std::error_code &error) {
+    return error == std::errc::no_such_file_or_directory || error == std::errc::not_a_directory;
+}
+
+// ---------------------------------------------------------------------------
+// Storage operations
+// ---------------------------------------------------------------------------
+
+// HTTP handlers and the annotation store share this file interface.
+class OpenFile {
+public:
+    explicit OpenFile(LocalFile &&file) : file_(std::move(file)) {}
+    explicit OpenFile(SftpFile &&file) : file_(std::move(file)) {}
+
+    OpenFile(const OpenFile &) = delete;
+    OpenFile &operator=(const OpenFile &) = delete;
+    OpenFile(OpenFile &&) = default;
+    OpenFile &operator=(OpenFile &&) = delete;
+    ~OpenFile() = default;
+
+    [[nodiscard]] std::uint64_t size() const {
+        return std::visit([](const auto &file) { return file.size(); }, file_);
+    }
+
+    std::size_t read(std::uint64_t offset, const std::span<char> &buffer) {
+        return std::visit([&](auto &file) { return file.read(offset, buffer); }, file_);
+    }
+
+    void write(const std::string_view &bytes) {
+        auto remaining = bytes;
+        while (!remaining.empty()) {
+            const auto written =
+                std::visit([&](auto &file) { return file.write(remaining); }, file_);
+            remaining.remove_prefix(written);
+        }
+    }
+
+    void close() {
+        std::visit([](auto &file) { file.close(); }, file_);
+    }
+
+private:
+    std::variant<LocalFile, SftpFile> file_;
+};
+
+class Storage {
+public:
+    explicit Storage(const SshOptions &options)
+        : remote_(options.host.empty() ? nullptr : std::make_unique<SshFilesystem>(options)) {}
+
+    Storage(const Storage &) = delete;
+    Storage &operator=(const Storage &) = delete;
+    Storage(Storage &&) = delete;
+    Storage &operator=(Storage &&) = delete;
+    ~Storage() = default;
+
+    [[nodiscard]] std::optional<fs::path> canonical(const fs::path &path) const {
+        if (remote_)
+            return remote_->canonical(path);
+        std::error_code error;
+        const auto resolved = fs::canonical(path, error);
+        if (local_path_missing(error) || error == std::errc::too_many_symbolic_link_levels) {
+            return std::nullopt;
+        }
+        if (error)
+            throw fs::filesystem_error("Resolve", path, error);
+        return resolved;
+    }
+
+    [[nodiscard]] FileInfo stat(const fs::path &path, bool follow = true) const {
+        if (remote_)
+            return remote_->stat(path, follow);
+        std::error_code error;
+        const auto file_status = follow ? fs::status(path, error) : fs::symlink_status(path, error);
+        if (error && !local_path_missing(error))
+            throw fs::filesystem_error("Stat", path, error);
+        std::optional<std::uint64_t> size;
+        if (fs::is_regular_file(file_status)) {
+            const auto bytes = fs::file_size(path, error);
+            if (!error)
+                size = bytes;
+        }
+        return FileInfo{file_status, size};
+    }
+
+    [[nodiscard]] fs::file_status status(const fs::path &path, bool follow = true) const {
+        return stat(path, follow).status;
+    }
+
+    [[nodiscard]] std::vector<DirectoryEntry> list(const fs::path &path) const {
+        if (remote_)
+            return remote_->list(path);
+        std::vector<DirectoryEntry> entries;
+        for (const auto &entry : fs::directory_iterator(path)) {
+            entries.push_back({entry.path().filename(), entry.symlink_status()});
+        }
+        return entries;
+    }
+
+    [[nodiscard]] OpenFile open_read(const fs::path &path) const { return open(path, O_RDONLY); }
+
+    [[nodiscard]] OpenFile create(const fs::path &path) const {
+        return open(path, O_WRONLY | O_CREAT | O_EXCL);
+    }
+
+    [[nodiscard]] bool create_directory(const fs::path &path) const {
+        if (remote_)
+            return remote_->create_directory(path);
+        std::error_code error;
+        const auto created = fs::create_directory(path, error);
+        if (error == std::errc::file_exists)
+            return false;
+        if (error)
+            throw fs::filesystem_error("Create directory", path, error);
+        return created;
+    }
+
+    void rename(const fs::path &source, const fs::path &destination) const {
+        if (remote_) {
+            remote_->rename(source, destination);
+        } else {
+            fs::rename(source, destination);
+        }
+    }
+
+    void permissions(const fs::path &path, fs::perms mode) const {
+        if (remote_) {
+            remote_->permissions(path, mode);
+        } else {
+            fs::permissions(path, mode);
+        }
+    }
+
+    void remove(const fs::path &path) const {
+        if (remote_) {
+            remote_->remove(path);
+        } else {
+            fs::remove(path);
+        }
+    }
+
+private:
+    [[nodiscard]] OpenFile open(const fs::path &path, int flags) const {
+        if (remote_)
+            return OpenFile(remote_->open(path, flags));
+        return OpenFile(LocalFile(path, flags));
+    }
+
+    std::unique_ptr<SshFilesystem> remote_;
+};
+
+// ---------------------------------------------------------------------------
 // File helpers
 // ---------------------------------------------------------------------------
 
-std::string read_file(const fs::path &path) {
-    std::ifstream input(path, std::ios::binary);
-    if (!input) throw std::runtime_error("Cannot read file: " + path.string());
-    std::string content;
-    std::error_code error;
-    const auto size = fs::file_size(path, error);
-    if (!error) content.reserve(static_cast<std::size_t>(size));
-    content.assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
-    if (input.bad()) throw std::runtime_error("Cannot read file: " + path.string());
+std::string read_file(const Storage &storage, const fs::path &path,
+                      const std::optional<std::uint64_t> &known_size = std::nullopt) {
+    auto file = storage.open_read(path);
+    const auto size = static_cast<std::size_t>(known_size ? *known_size : file.size());
+    std::string content(size, '\0');
+    std::size_t offset = 0;
+    while (offset < size) {
+        const auto chunk = std::min(size - offset, download_chunk_bytes);
+        const auto count = file.read(offset, std::span<char>(content.data() + offset, chunk));
+        if (count == 0) {
+            content.resize(offset);
+            break;
+        }
+        offset += count;
+    }
     return content;
 }
 
-void write_file(const fs::path &path, std::string_view content) {
-    std::ofstream output(path, std::ios::binary | std::ios::trunc);
-    if (!output) throw std::runtime_error("Cannot write file: " + path.string());
-    output.write(content.data(), static_cast<std::streamsize>(content.size()));
-    output.flush();
-    if (!output) throw std::runtime_error("Cannot write file: " + path.string());
-}
+// An unfinished upload or sidecar is removed on scope exit.
+class TemporaryFile {
+public:
+    TemporaryFile(const Storage &storage, const fs::path &destination)
+        : storage_(storage), destination_(destination),
+          temporary_(destination.parent_path() /
+                     std::format("{}{}.part", temporary_file_prefix, new_uuid())),
+          output_(storage_.create(temporary_)), committed_(false) {}
 
-// Replaces a file in one step, so a crash or a full disk can never leave a
-// truncated file behind.
-void write_atomically(const fs::path &path, std::string_view content) {
-    auto temporary = path;
-    temporary += ".tmp";
-    write_file(temporary, content);
+    TemporaryFile(const TemporaryFile &) = delete;
+    TemporaryFile &operator=(const TemporaryFile &) = delete;
+    TemporaryFile(TemporaryFile &&) = delete;
+    TemporaryFile &operator=(TemporaryFile &&) = delete;
 
-    std::error_code error;
-    if (fs::exists(path, error)) {
-        fs::permissions(temporary, fs::status(path, error).permissions(), error);
+    ~TemporaryFile() {
+        if (committed_)
+            return;
+        output_.reset();
+        try {
+            storage_.remove(temporary_);
+        } catch (const std::exception &error) {
+            std::cerr << "Cannot remove temporary file: " << error.what() << '\n';
+        }
     }
-    fs::rename(temporary, path, error);
-    if (error) {
-        std::error_code ignored;
-        fs::remove(temporary, ignored);
-        throw std::runtime_error("Cannot write file: " + path.string());
+
+    void write(const std::string_view &bytes) { output_->write(bytes); }
+
+    void commit(fs::perms mode = fs::perms::unknown) {
+        output_->close();
+        output_.reset();
+        if (mode != fs::perms::unknown)
+            storage_.permissions(temporary_, mode);
+        storage_.rename(temporary_, destination_);
+        committed_ = true;
     }
-}
+
+private:
+    const Storage &storage_;
+    fs::path destination_;
+    fs::path temporary_;
+    std::optional<OpenFile> output_;
+    bool committed_;
+};
 
 // ---------------------------------------------------------------------------
 // Raster image inspection
@@ -407,17 +1114,22 @@ struct RasterFormat {
 
     [[nodiscard]] std::string_view name() const {
         switch (kind) {
-        case Kind::png: return "png";
-        case Kind::jpeg: return "jpeg";
-        case Kind::webp: return "webp";
-        case Kind::gif: return "gif";
+        case Kind::png:
+            return "png";
+        case Kind::jpeg:
+            return "jpeg";
+        case Kind::webp:
+            return "webp";
+        case Kind::gif:
+            return "gif";
         }
         return "unknown";
     }
 };
 
 std::optional<RasterFormat> sniff_raster_format(std::string_view bytes) {
-    static constexpr std::array<char, 8> png_signature{'\x89', 'P', 'N', 'G', '\r', '\n', '\x1a', '\n'};
+    static constexpr std::array<char, 8> png_signature{'\x89', 'P',  'N',    'G',
+                                                       '\r',   '\n', '\x1a', '\n'};
     const auto starts_with_bytes = [bytes](std::string_view prefix) {
         return bytes.size() >= prefix.size() && bytes.starts_with(prefix);
     };
@@ -452,7 +1164,8 @@ void png_read_from_memory(png_structp png, png_bytep output, png_size_t count) {
     const auto take = std::min<std::size_t>(count, remaining);
     std::memcpy(output, reader->data + reader->offset, take);
     reader->offset += take;
-    if (take < count) png_error(png, "unexpected end of PNG data");
+    if (take < count)
+        png_error(png, "unexpected end of PNG data");
 }
 
 [[noreturn]] void png_fail(png_structp png, png_const_charp) { png_longjmp(png, 1); }
@@ -460,9 +1173,10 @@ void png_read_from_memory(png_structp png, png_bytep output, png_size_t count) {
 void png_ignore_warning(png_structp, png_const_charp) {}
 
 bool png_is_decodable(std::string_view bytes) {
-    png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, png_fail,
-                                            png_ignore_warning);
-    if (png == nullptr) return false;
+    png_structp png =
+        png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, png_fail, png_ignore_warning);
+    if (png == nullptr)
+        return false;
     png_infop info = png_create_info_struct(png);
     if (info == nullptr) {
         png_destroy_read_struct(&png, nullptr, nullptr);
@@ -520,8 +1234,8 @@ void jpeg_ignore_message(j_common_ptr, int) {}
 
 bool jpeg_is_decodable(std::string_view bytes) {
     // Allocated on the heap because libjpeg longjmps out of its own frames.
-    auto *info = static_cast<jpeg_decompress_struct *>(
-        std::calloc(1, sizeof(jpeg_decompress_struct)));
+    auto *info =
+        static_cast<jpeg_decompress_struct *>(std::calloc(1, sizeof(jpeg_decompress_struct)));
     auto *manager = static_cast<JpegErrorManager *>(std::calloc(1, sizeof(JpegErrorManager)));
     if (info == nullptr || manager == nullptr) {
         std::free(info);
@@ -551,7 +1265,8 @@ bool jpeg_is_decodable(std::string_view bytes) {
             if (row_buffer != nullptr) {
                 while (info->output_scanline < info->output_height) {
                     JSAMPROW rows[1] = {const_cast<unsigned char *>(row_buffer)};
-                    if (jpeg_read_scanlines(info, rows, 1) != 1) break;
+                    if (jpeg_read_scanlines(info, rows, 1) != 1)
+                        break;
                 }
                 jpeg_finish_decompress(info);
                 decodable = true;
@@ -559,7 +1274,8 @@ bool jpeg_is_decodable(std::string_view bytes) {
         }
     }
 
-    if (created != 0) jpeg_destroy_decompress(info);
+    if (created != 0)
+        jpeg_destroy_decompress(info);
     std::free(const_cast<unsigned char *>(row_buffer));
     std::free(info);
     std::free(manager);
@@ -599,19 +1315,24 @@ bool gif_is_decodable(std::string_view bytes) {
     GifMemoryReader reader{reinterpret_cast<const std::uint8_t *>(bytes.data()), bytes.size(), 0};
     int error = 0;
     GifFileType *gif = DGifOpen(&reader, gif_read_from_memory, &error);
-    if (gif == nullptr) return false;
-    const bool decodable = DGifSlurp(gif) == GIF_OK && gif->ImageCount > 0 && gif->SWidth > 0 &&
-                           gif->SHeight > 0;
+    if (gif == nullptr)
+        return false;
+    const bool decodable =
+        DGifSlurp(gif) == GIF_OK && gif->ImageCount > 0 && gif->SWidth > 0 && gif->SHeight > 0;
     DGifCloseFile(gif, &error);
     return decodable;
 }
 
 bool raster_is_decodable(const RasterFormat &format, std::string_view bytes) {
     switch (format.kind) {
-    case RasterFormat::Kind::png: return png_is_decodable(bytes);
-    case RasterFormat::Kind::jpeg: return jpeg_is_decodable(bytes);
-    case RasterFormat::Kind::webp: return webp_is_decodable(bytes);
-    case RasterFormat::Kind::gif: return gif_is_decodable(bytes);
+    case RasterFormat::Kind::png:
+        return png_is_decodable(bytes);
+    case RasterFormat::Kind::jpeg:
+        return jpeg_is_decodable(bytes);
+    case RasterFormat::Kind::webp:
+        return webp_is_decodable(bytes);
+    case RasterFormat::Kind::gif:
+        return gif_is_decodable(bytes);
     }
     return false;
 }
@@ -635,18 +1356,19 @@ struct RasterImageDocument {
 
 using LoadedDocument = std::variant<TextDocument, RasterImageDocument>;
 
-LoadedDocument load_document(const fs::path &path) {
-    auto bytes = read_file(path);
+LoadedDocument load_document(const Storage &storage, const fs::path &path) {
+    auto bytes = read_file(storage, path);
     if (const auto format = sniff_raster_format(bytes)) {
         if (!raster_is_decodable(*format, bytes)) {
-            throw UnsupportedFileError(std::format("Cannot decode {} image: {}", format->name(),
-                                                   path.string()));
+            throw UnsupportedFileError(
+                std::format("Cannot decode {} image: {}", format->name(), path.string()));
         }
         return RasterImageDocument{*format};
     }
     if (!utf8::is_valid(bytes.begin(), bytes.end())) {
-        throw UnsupportedFileError(std::format("Only UTF-8 text files and {} images are supported: {}",
-                                             supported_raster_formats(), path.string()));
+        throw UnsupportedFileError(
+            std::format("Only UTF-8 text files and {} images are supported: {}",
+                        supported_raster_formats(), path.string()));
     }
     return TextDocument{std::move(bytes)};
 }
@@ -655,9 +1377,8 @@ LoadedDocument load_document(const fs::path &path) {
 std::string_view json_message(const json::exception &error) {
     const std::string_view message = error.what();
     const auto close = message.find("] ");
-    return message.starts_with('[') && close != std::string_view::npos
-               ? message.substr(close + 2)
-               : message;
+    return message.starts_with('[') && close != std::string_view::npos ? message.substr(close + 2)
+                                                                       : message;
 }
 
 // ---------------------------------------------------------------------------
@@ -674,8 +1395,10 @@ struct TextAnnotation {
 };
 
 void to_json(json &output, const TextAnnotation &annotation) {
-    output = json{{"id", annotation.id},         {"start", annotation.start},
-                  {"end", annotation.end},       {"comment", annotation.comment},
+    output = json{{"id", annotation.id},
+                  {"start", annotation.start},
+                  {"end", annotation.end},
+                  {"comment", annotation.comment},
                   {"created_at", annotation.created_at},
                   {"updated_at", annotation.updated_at}};
 }
@@ -707,9 +1430,7 @@ struct Point {
     double y;
 };
 
-void to_json(json &output, const Point &point) {
-    output = json{{"x", point.x}, {"y", point.y}};
-}
+void to_json(json &output, const Point &point) { output = json{{"x", point.x}, {"y", point.y}}; }
 
 void from_json(const json &input, Point &point) {
     point.x = input.at("x").get<double>();
@@ -875,9 +1596,12 @@ struct PopupNoteAnnotation {
 };
 
 void to_json(json &output, const PopupNoteAnnotation &annotation) {
-    output = json{{"id", annotation.id},       {"type", PopupNoteAnnotation::type_name},
-                  {"x", annotation.x},         {"y", annotation.y},
-                  {"text", annotation.text},   {"created_at", annotation.created_at},
+    output = json{{"id", annotation.id},
+                  {"type", PopupNoteAnnotation::type_name},
+                  {"x", annotation.x},
+                  {"y", annotation.y},
+                  {"text", annotation.text},
+                  {"created_at", annotation.created_at},
                   {"updated_at", annotation.updated_at}};
 }
 
@@ -890,9 +1614,8 @@ void from_json(const json &input, PopupNoteAnnotation &annotation) {
     annotation.updated_at = input.at("updated_at").get<Timestamp>();
 }
 
-using ImageAnnotation =
-    std::variant<RectangleAnnotation, EllipseAnnotation, LineSegmentAnnotation,
-                 FreehandAnnotation, PopupNoteAnnotation>;
+using ImageAnnotation = std::variant<RectangleAnnotation, EllipseAnnotation, LineSegmentAnnotation,
+                                     FreehandAnnotation, PopupNoteAnnotation>;
 
 void to_json(json &output, const ImageAnnotation &annotation) {
     std::visit([&output](const auto &value) { to_json(output, value); }, annotation);
@@ -916,7 +1639,8 @@ void from_json(const json &input, ImageAnnotation &annotation) {
 }
 
 const std::string &annotation_id(const ImageAnnotation &annotation) {
-    return std::visit([](const auto &value) -> const std::string & { return value.id; }, annotation);
+    return std::visit([](const auto &value) -> const std::string & { return value.id; },
+                      annotation);
 }
 
 // ---------------------------------------------------------------------------
@@ -966,19 +1690,15 @@ void to_json(json &output, const AnnotationDocument &document) {
     std::visit([&output](const auto &value) { to_json(output, value); }, document);
 }
 
-std::int64_t document_size(const AnnotationDocument &document) {
-    return std::visit(
-        [](const auto &value) { return static_cast<std::int64_t>(value.annotations.size()); },
-        document);
-}
-
 // ---------------------------------------------------------------------------
 // Field validation
 // ---------------------------------------------------------------------------
 
 bool is_hex_color(std::string_view color) {
-    if (color.size() != 7 && color.size() != 9) return false;
-    if (color.front() != '#') return false;
+    if (color.size() != 7 && color.size() != 9)
+        return false;
+    if (color.front() != '#')
+        return false;
     return std::ranges::all_of(color.substr(1), [](char character) {
         return std::isxdigit(static_cast<unsigned char>(character)) != 0;
     });
@@ -1078,7 +1798,8 @@ std::string require_string(const json &payload, std::string_view field) {
 
 std::string require_identifier(const json &payload) {
     auto id = payload.at("id").get<std::string>();
-    if (id.empty()) throw BadRequestError("id must not be empty");
+    if (id.empty())
+        throw BadRequestError("id must not be empty");
     return id;
 }
 
@@ -1118,17 +1839,18 @@ std::vector<Point> require_points(const json &payload) {
 // ---------------------------------------------------------------------------
 
 // Ids arrive from JavaScript as offsets inside the document; clamp them.
-std::int64_t clamp_offset(const json &payload, std::string_view field,
-                          std::int64_t text_length) {
+std::int64_t clamp_offset(const json &payload, std::string_view field, std::int64_t text_length) {
     const auto value = payload.at(std::string(field)).get<std::int64_t>();
     return std::clamp(value, std::int64_t{0}, text_length);
 }
 
 std::vector<TextAnnotation> add_text_annotation(std::vector<TextAnnotation> annotations,
-                                               std::int64_t start, std::int64_t end,
-                                               const std::string &comment) {
-    if (start > end) std::swap(start, end);
-    if (start == end) return annotations;
+                                                std::int64_t start, std::int64_t end,
+                                                const std::string &comment) {
+    if (start > end)
+        std::swap(start, end);
+    if (start == end)
+        return annotations;
 
     std::vector<std::string> merged_comments;
     if (const auto trimmed = strip(comment); !trimmed.empty()) {
@@ -1154,7 +1876,8 @@ std::vector<TextAnnotation> add_text_annotation(std::vector<TextAnnotation> anno
         }
         for (const auto &annotation : overlapping) {
             const auto text = strip(annotation.comment);
-            if (text.empty()) continue;
+            if (text.empty())
+                continue;
             if (std::ranges::find(merged_comments, text) == merged_comments.end()) {
                 merged_comments.emplace_back(text);
             }
@@ -1164,7 +1887,8 @@ std::vector<TextAnnotation> add_text_annotation(std::vector<TextAnnotation> anno
 
     std::string joined_comment;
     for (const auto &part : merged_comments) {
-        if (!joined_comment.empty()) joined_comment += "\n\n";
+        if (!joined_comment.empty())
+            joined_comment += "\n\n";
         joined_comment += part;
     }
 
@@ -1181,9 +1905,11 @@ std::vector<TextAnnotation> add_text_annotation(std::vector<TextAnnotation> anno
 }
 
 std::vector<TextAnnotation> remove_text_range(std::vector<TextAnnotation> annotations,
-                                             std::int64_t start, std::int64_t end) {
-    if (start > end) std::swap(start, end);
-    if (start == end) return annotations;
+                                              std::int64_t start, std::int64_t end) {
+    if (start > end)
+        std::swap(start, end);
+    if (start == end)
+        return annotations;
 
     std::vector<TextAnnotation> updated;
     for (const auto &annotation : annotations) {
@@ -1213,8 +1939,8 @@ std::vector<TextAnnotation> remove_text_range(std::vector<TextAnnotation> annota
 }
 
 std::vector<TextAnnotation> update_text_comment(const std::vector<TextAnnotation> &annotations,
-                                               const std::string &annotation_id,
-                                               const std::string &comment) {
+                                                const std::string &annotation_id,
+                                                const std::string &comment) {
     bool found = false;
     std::vector<TextAnnotation> updated;
     updated.reserve(annotations.size());
@@ -1229,7 +1955,8 @@ std::vector<TextAnnotation> update_text_comment(const std::vector<TextAnnotation
         changed.updated_at = Timestamp::now();
         updated.push_back(std::move(changed));
     }
-    if (!found) throw BadRequestError("Unknown highlight id: " + annotation_id);
+    if (!found)
+        throw BadRequestError("Unknown highlight id: " + annotation_id);
     return updated;
 }
 
@@ -1264,7 +1991,8 @@ template <class Annotation>
 std::vector<ImageAnnotation> append_image_annotation(std::vector<ImageAnnotation> annotations,
                                                      Annotation annotation) {
     const auto created_at = Timestamp::now();
-    if (annotation.id.empty()) annotation.id = new_uuid();
+    if (annotation.id.empty())
+        annotation.id = new_uuid();
     annotation.created_at = created_at;
     annotation.updated_at = created_at;
     validate_annotation(annotation);
@@ -1353,14 +2081,18 @@ std::vector<ImageAnnotation> update_popup_note(const std::vector<ImageAnnotation
         }
         found = true;
         auto changed = *note;
-        if (has_text) changed.text = text;
-        if (has_x) changed.x = x;
-        if (has_y) changed.y = y;
+        if (has_text)
+            changed.text = text;
+        if (has_x)
+            changed.x = x;
+        if (has_y)
+            changed.y = y;
         changed.updated_at = Timestamp::now();
         validate_annotation(changed);
         updated.emplace_back(std::move(changed));
     }
-    if (!found) throw BadRequestError("Unknown annotation id: " + id);
+    if (!found)
+        throw BadRequestError("Unknown annotation id: " + id);
     return updated;
 }
 
@@ -1368,8 +2100,9 @@ std::vector<ImageAnnotation> remove_image_annotation(std::vector<ImageAnnotation
                                                      const json &payload) {
     const auto id = require_identifier(payload);
     const auto before = annotations.size();
-    std::erase_if(annotations,
-                  [&](const ImageAnnotation &annotation) { return annotation_id(annotation) == id; });
+    std::erase_if(annotations, [&](const ImageAnnotation &annotation) {
+        return annotation_id(annotation) == id;
+    });
     if (annotations.size() == before) {
         throw BadRequestError("Unknown annotation id: " + id);
     }
@@ -1396,7 +2129,8 @@ std::vector<ImageAnnotation> normalize_image_annotations(std::vector<ImageAnnota
 // ---------------------------------------------------------------------------
 
 template <class Annotation> [[nodiscard]] bool assign_missing_id(Annotation &annotation) {
-    if (!annotation.id.empty()) return false;
+    if (!annotation.id.empty())
+        return false;
     annotation.id = new_uuid();
     return true;
 }
@@ -1404,7 +2138,8 @@ template <class Annotation> [[nodiscard]] bool assign_missing_id(Annotation &ann
 [[nodiscard]] bool assign_missing_ids(TextAnnotationDocument &document) {
     bool minted = false;
     for (auto &annotation : document.annotations) {
-        if (assign_missing_id(annotation)) minted = true;
+        if (assign_missing_id(annotation))
+            minted = true;
     }
     return minted;
 }
@@ -1414,7 +2149,8 @@ template <class Annotation> [[nodiscard]] bool assign_missing_id(Annotation &ann
     for (auto &annotation : document.annotations) {
         std::visit(
             [&minted](auto &value) {
-                if (assign_missing_id(value)) minted = true;
+                if (assign_missing_id(value))
+                    minted = true;
             },
             annotation);
     }
@@ -1428,51 +2164,28 @@ template <class Annotation> [[nodiscard]] bool assign_missing_id(Annotation &ann
 // a source file never creates a sidecar; only a mutation writes one.
 // ---------------------------------------------------------------------------
 
+constexpr std::string_view sidecar_suffix = ".json";
+
 class SidecarFile {
-  public:
-    explicit SidecarFile(fs::path source_path)
-        : metadata_path_(std::move(source_path).string() + ".json") {}
-
-    [[nodiscard]] const fs::path &metadata_path() const noexcept { return metadata_path_; }
-
-    [[nodiscard]] bool exists() const {
-        std::error_code error;
-        return fs::is_regular_file(metadata_path_, error);
-    }
-
-    [[nodiscard]] std::int64_t annotation_count() const {
-        // The listing asks for a count only. A malformed sidecar must not break
-        // the whole directory page; opening the file reports the error in full.
-        try {
-            if (!exists()) return 0;
-            const auto document = json::parse(read_file(metadata_path_));
-            if (!document.is_object()) return 0;
-            const auto &annotations = document.at("annotations");
-            return annotations.is_array() ? static_cast<std::int64_t>(annotations.size()) : 0;
-        } catch (const std::exception &) {
-            return 0;
-        }
-    }
+public:
+    SidecarFile(const Storage &storage, const fs::path &source_path)
+        : storage_(storage), metadata_path_(source_path.string().append(sidecar_suffix)) {}
 
     template <class Document> [[nodiscard]] Document load_as() const {
-        std::error_code error;
-        if (!fs::exists(metadata_path_, error)) {
-            if (error) {
-                throw std::runtime_error("Cannot access sidecar: " + metadata_path_.string());
-            }
+        const auto info = storage_.stat(metadata_path_);
+        if (!fs::exists(info.status))
             return Document{};
-        }
 
         json document;
         try {
-            document = json::parse(read_file(metadata_path_));
+            document = json::parse(read_file(storage_, metadata_path_, info.size));
         } catch (const json::exception &) {
             throw BadRequestError("Invalid JSON in sidecar: " + metadata_path_.string());
         }
         if (!document.is_object()) {
-            throw BadRequestError(
-                std::format(R"(Sidecar must be an object like {{"kind": "{}", "annotations": [...]}}: {})",
-                            Document::kind, metadata_path_.string()));
+            throw BadRequestError(std::format(
+                R"(Sidecar must be an object like {{"kind": "{}", "annotations": [...]}}: {})",
+                Document::kind, metadata_path_.string()));
         }
         try {
             return document.get<Document>();
@@ -1485,10 +2198,14 @@ class SidecarFile {
     }
 
     void save(const AnnotationDocument &document) const {
-        write_atomically(metadata_path_, json(document).dump(2) + "\n");
+        const auto existing = storage_.status(metadata_path_);
+        TemporaryFile output(storage_, metadata_path_);
+        output.write(json(document).dump(2) + "\n");
+        output.commit(existing.permissions());
     }
 
-  private:
+private:
+    const Storage &storage_;
     fs::path metadata_path_;
 };
 
@@ -1496,53 +2213,52 @@ class SidecarFile {
 // AppState
 // ---------------------------------------------------------------------------
 
-// What the directory listing needs to know about one file. Sidecars are
-// optional, so "present but empty" and "absent" are different states.
-struct AnnotationStatus {
-    std::int64_t count = 0;
-    bool sidecar_present = false;
-};
-
 class AppState {
-  public:
-    explicit AppState(const fs::path &root_path, bool sidecar_writable = true)
-        : root_path_(resolved_path(fs::absolute(root_path)).value_or(fs::absolute(root_path))),
-          sidecar_writable_(sidecar_writable) {}
+public:
+    AppState(const Storage &storage, const fs::path &root_path, bool sidecar_writable)
+        : storage_(storage), mutex_(), root_path_(root_path), sidecar_writable_(sidecar_writable),
+          memory_documents_() {}
+
+    AppState(const AppState &) = delete;
+    AppState &operator=(const AppState &) = delete;
+    AppState(AppState &&) = delete;
+    AppState &operator=(AppState &&) = delete;
+    ~AppState() = default;
+
+    [[nodiscard]] const Storage &storage() const noexcept { return storage_; }
 
     [[nodiscard]] const fs::path &root_path() const noexcept { return root_path_; }
 
     [[nodiscard]] bool sidecar_writable() const noexcept { return sidecar_writable_; }
 
-    // Used by the directory listing. It never creates a sidecar and never
-    // throws for a malformed one; the annotation view reports those loudly.
-    [[nodiscard]] AnnotationStatus annotation_status(const fs::path &source_path) const {
-        const SidecarFile sidecar(source_path);
-        if (sidecar_writable_) return {sidecar.annotation_count(), sidecar.exists()};
+    [[nodiscard]] bool has_memory_annotations(const fs::path &source_path) const {
+        if (sidecar_writable_)
+            return false;
 
-        // Read-only sidecars: an existing sidecar is still reported, but once
-        // this run has written an in-memory document it takes precedence.
-        const bool sidecar_present = sidecar.exists();
-        std::scoped_lock lock(mutex_);
+        const std::scoped_lock lock(mutex_);
         const auto found = memory_documents_.find(source_path.string());
-        if (found == memory_documents_.end()) {
-            return {sidecar.annotation_count(), sidecar_present};
-        }
-        return {document_size(found->second), sidecar_present};
+        return found != memory_documents_.end() &&
+               std::visit([](const auto &document) { return !document.annotations.empty(); },
+                          found->second);
     }
 
-    // Maps a URI path onto the filesystem, refusing anything outside the root.
-    [[nodiscard]] std::optional<fs::path> filesystem_path_from_uri_path(
-        std::string_view uri_path) const {
+    [[nodiscard]] std::optional<fs::path>
+    filesystem_path(const std::vector<std::string> &components) const {
         fs::path candidate = root_path_;
-        for (const auto &component : uri_path_components(uri_path)) candidate /= component;
-        const auto resolved = resolved_path(candidate);
-        if (!resolved || !is_within(root_path_, *resolved)) return std::nullopt;
-        return resolved;
+        for (const auto &component : components)
+            candidate /= component;
+        return storage_.canonical(candidate);
+    }
+
+    [[nodiscard]] std::optional<fs::path>
+    filesystem_path_from_uri_path(std::string_view uri_path) const {
+        const auto components = uri_path_components(uri_path);
+        return components ? filesystem_path(*components) : std::nullopt;
     }
 
     [[nodiscard]] json text_annotations_payload(std::string_view uri_path) {
         const auto text_path = require_existing_file(uri_path);
-        const auto document = load_document(text_path);
+        const auto document = load_document(storage_, text_path);
         const auto *text = std::get_if<TextDocument>(&document);
         if (text == nullptr) {
             throw BadRequestError("Not a UTF-8 text file: " + text_path.string());
@@ -1550,9 +2266,8 @@ class AppState {
 
         std::scoped_lock lock(mutex_);
         auto annotations = load_annotations<TextAnnotationDocument>(text_path);
-        annotations.annotations =
-            normalize_text_annotations(std::move(annotations.annotations),
-                                       codepoint_length(text->bytes));
+        annotations.annotations = normalize_text_annotations(std::move(annotations.annotations),
+                                                             codepoint_length(text->bytes));
         return json(annotations);
     }
 
@@ -1568,7 +2283,7 @@ class AppState {
 
     [[nodiscard]] json mutate_text(std::string_view uri_path, const json &payload) {
         const auto text_path = require_existing_file(uri_path);
-        const auto loaded = load_document(text_path);
+        const auto loaded = load_document(storage_, text_path);
         const auto *text = std::get_if<TextDocument>(&loaded);
         if (text == nullptr) {
             throw BadRequestError("Not a UTF-8 text file: " + text_path.string());
@@ -1577,15 +2292,13 @@ class AppState {
 
         std::scoped_lock lock(mutex_);
         auto document = load_annotations<TextAnnotationDocument>(text_path);
-        auto annotations =
-            normalize_text_annotations(std::move(document.annotations), text_length);
+        auto annotations = normalize_text_annotations(std::move(document.annotations), text_length);
 
         const auto action = payload.value("action", std::string{"none"});
         if (action == "add") {
-            annotations = add_text_annotation(std::move(annotations),
-                                              clamp_offset(payload, "start", text_length),
-                                              clamp_offset(payload, "end", text_length),
-                                              payload.value("comment", std::string{}));
+            annotations = add_text_annotation(
+                std::move(annotations), clamp_offset(payload, "start", text_length),
+                clamp_offset(payload, "end", text_length), payload.value("comment", std::string{}));
         } else if (action == "remove_range") {
             annotations = remove_text_range(std::move(annotations),
                                             clamp_offset(payload, "start", text_length),
@@ -1594,7 +2307,8 @@ class AppState {
             annotations = update_text_comment(annotations, require_identifier(payload),
                                               payload.value("comment", std::string{}));
         } else if (action == "remove_id") {
-            annotations = remove_text_annotation(std::move(annotations), require_identifier(payload));
+            annotations =
+                remove_text_annotation(std::move(annotations), require_identifier(payload));
         } else {
             throw BadRequestError("Unsupported action for text annotations: " + action);
         }
@@ -1640,34 +2354,37 @@ class AppState {
     // Resolves a URI path to an existing file, or throws the right error.
     [[nodiscard]] fs::path require_existing_file(std::string_view uri_path) const {
         const auto resolved = filesystem_path_from_uri_path(uri_path);
-        std::error_code error;
-        if (!resolved || !fs::exists(*resolved, error)) {
+        const auto status =
+            resolved ? storage_.status(*resolved) : fs::file_status(fs::file_type::not_found);
+        if (!fs::exists(status)) {
             throw RequestNotFoundError("File not found: " + std::string(uri_path));
         }
-        if (fs::is_directory(*resolved, error)) {
-            throw BadRequestError("Path is a directory: " + std::string(uri_path));
+        if (!fs::is_regular_file(status)) {
+            throw BadRequestError("Path is not a regular file: " + std::string(uri_path));
         }
         return *resolved;
     }
 
-  private:
-    static void require_raster_image(const fs::path &path) {
-        const auto document = load_document(path);
+private:
+    void require_raster_image(const fs::path &path) const {
+        const auto document = load_document(storage_, path);
         if (!std::holds_alternative<RasterImageDocument>(document)) {
             throw BadRequestError(
                 std::format("Not a {} image: {}", supported_raster_formats(), path.string()));
         }
     }
 
-    template <class Document> [[nodiscard]] Document read_annotations(const fs::path &source_path) const {
-        if (sidecar_writable_) return SidecarFile(source_path).template load_as<Document>();
+    template <class Document>
+    [[nodiscard]] Document read_annotations(const fs::path &source_path) const {
+        if (sidecar_writable_)
+            return SidecarFile(storage_, source_path).template load_as<Document>();
 
         // Sidecars stay readable with --no-sidecar: an existing one seeds the
         // in-memory state. After the first mutation, memory is authoritative so
         // the run sees its own annotations rather than the stale sidecar.
         const auto found = memory_documents_.find(source_path.string());
         if (found == memory_documents_.end()) {
-            return SidecarFile(source_path).template load_as<Document>();
+            return SidecarFile(storage_, source_path).template load_as<Document>();
         }
         if (!std::holds_alternative<Document>(found->second)) {
             throw BadRequestError("Annotations for this path have a different kind: " +
@@ -1676,9 +2393,10 @@ class AppState {
         return std::get<Document>(found->second);
     }
 
-    template <class Document> void write_annotations(const fs::path &source_path, Document document) {
+    template <class Document>
+    void write_annotations(const fs::path &source_path, Document document) {
         if (sidecar_writable_) {
-            SidecarFile(source_path).save(AnnotationDocument{std::move(document)});
+            SidecarFile(storage_, source_path).save(AnnotationDocument{std::move(document)});
             return;
         }
         memory_documents_[source_path.string()] = AnnotationDocument{std::move(document)};
@@ -1689,13 +2407,15 @@ class AppState {
     // of an already-identified sidecar writes nothing.
     template <class Document> [[nodiscard]] Document load_annotations(const fs::path &source_path) {
         auto document = read_annotations<Document>(source_path);
-        if (assign_missing_ids(document)) write_annotations(source_path, document);
+        if (assign_missing_ids(document))
+            write_annotations(source_path, document);
         return document;
     }
 
+    const Storage &storage_;
     mutable std::mutex mutex_;
     fs::path root_path_;
-    bool sidecar_writable_ = true;
+    bool sidecar_writable_;
     std::map<std::string, AnnotationDocument> memory_documents_;
 };
 
@@ -1718,33 +2438,6 @@ void send_html(httplib::Response &response, std::string body, int status = http_
     response.set_content(std::move(body), "text/html; charset=utf-8");
 }
 
-// A file opened for one response. cpp-httplib asks for a range byte at a time
-// by offset, so one stream is opened and seeked between provider calls.
-class DownloadStream {
-  public:
-    explicit DownloadStream(const fs::path &path) : input_(path, std::ios::binary) {
-        if (!input_) throw std::runtime_error("Cannot read file: " + path.string());
-    }
-
-    DownloadStream(const DownloadStream &) = delete;
-    DownloadStream &operator=(const DownloadStream &) = delete;
-
-    bool write_next(std::size_t offset, std::size_t length, httplib::DataSink &sink) {
-        input_.clear();
-        input_.seekg(static_cast<std::streamoff>(offset));
-        if (!input_) return false;
-
-        std::vector<char> buffer(std::min(length, download_chunk_bytes));
-        input_.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
-        const auto read = input_.gcount();
-        if (read <= 0) return false;
-        return sink.write(buffer.data(), static_cast<std::size_t>(read));
-    }
-
-  private:
-    std::ifstream input_;
-};
-
 // Recorded on a response so the post-routing handler can describe the whole
 // representation in a 416 Content-Range ("bytes */<size>").
 struct DownloadSize {
@@ -1755,30 +2448,36 @@ struct DownloadSize {
 // status unset lets cpp-httplib answer a valid Range request with 206 and feed
 // the provider the requested offsets; a file too short for the range becomes a
 // 416.
-void send_file(httplib::Response &response, const fs::path &path) {
-    std::error_code error;
-    const auto file_size = fs::file_size(path, error);
-    if (error) throw std::runtime_error("Cannot read file: " + path.string());
-
-    response.set_header(
-        "Content-Disposition",
-        std::format("attachment; filename*=UTF-8''{}",
-                    percent_encode(path.filename().string())));
+void send_file(const Storage &storage, httplib::Response &response, const fs::path &path,
+               const std::optional<std::uint64_t> &known_size) {
+    auto file = storage.open_read(path);
+    const auto file_size = known_size ? *known_size : file.size();
+    const auto content_type =
+        httplib::detail::find_content_type(path.string(), {}, "application/octet-stream");
     response.set_header("Accept-Ranges", "bytes");
     response.user_data.set("download-size", DownloadSize{static_cast<std::size_t>(file_size)});
 
     if (file_size == 0) {
         // A zero-length provider needs an explicit end marker; a plain empty
         // body is the simpler representation of an empty file.
-        response.set_content(std::string{}, "application/octet-stream");
+        response.set_content(std::string{}, content_type);
         return;
     }
 
-    auto stream = std::make_shared<DownloadStream>(path);
+    auto stream = std::make_shared<OpenFile>(std::move(file));
+    auto buffer = std::make_shared<std::vector<char>>(
+        static_cast<std::size_t>(std::min<std::uint64_t>(file_size, download_chunk_bytes)));
     response.set_content_provider(
-        static_cast<std::size_t>(file_size), "application/octet-stream",
-        [stream](std::size_t offset, std::size_t length, httplib::DataSink &sink) {
-            return stream->write_next(offset, length, sink);
+        static_cast<std::size_t>(file_size), content_type,
+        [stream, buffer](std::size_t offset, std::size_t length, httplib::DataSink &sink) {
+            try {
+                const auto chunk = std::min(length, buffer->size());
+                const auto count = stream->read(offset, std::span<char>(buffer->data(), chunk));
+                return count > 0 && sink.write(buffer->data(), count);
+            } catch (const std::exception &error) {
+                std::cerr << "Cannot stream file: " << error.what() << '\n';
+                return false;
+            }
         });
 }
 
@@ -1799,10 +2498,6 @@ template <class Handler> void respond(httplib::Response &response, Handler &&han
 // Streaming uploads
 // ---------------------------------------------------------------------------
 
-bool is_upload_temporary_name(std::string_view name) {
-    return name.starts_with(upload_temporary_prefix);
-}
-
 // An uploaded filename may arrive with a client-side directory attached (some
 // browsers send the full path). Keep only the last component and refuse the
 // names that could still escape the upload directory.
@@ -1812,73 +2507,25 @@ std::optional<std::string> sanitized_upload_name(std::string_view filename) {
     if (const auto slash = normalized.rfind('/'); slash != std::string::npos) {
         normalized.erase(0, slash + 1);
     }
-    if (normalized.empty() || normalized == "." || normalized == "..") return std::nullopt;
-    if (normalized.find('\0') != std::string::npos) return std::nullopt;
+    if (normalized.empty() || normalized == "." || normalized == "..")
+        return std::nullopt;
+    if (normalized.find('\0') != std::string::npos)
+        return std::nullopt;
     return normalized;
 }
-
-// One file part of an upload. The bytes go to a hidden temporary file next to
-// the destination; commit() atomically replaces the destination, while the
-// destructor removes the temporary file if the part never completes.
-class UploadPart {
-  public:
-    UploadPart(fs::path temporary, fs::path destination)
-        : temporary_(std::move(temporary)), destination_(std::move(destination)) {
-        output_.open(temporary_, std::ios::binary | std::ios::trunc);
-        if (!output_) {
-            std::error_code ignored;
-            fs::remove(temporary_, ignored);
-            throw std::runtime_error("Cannot create an upload in " +
-                                     temporary_.parent_path().string());
-        }
-    }
-
-    UploadPart(const UploadPart &) = delete;
-    UploadPart &operator=(const UploadPart &) = delete;
-
-    ~UploadPart() {
-        if (committed_) return;
-        output_.close();
-        std::error_code ignored;
-        fs::remove(temporary_, ignored);
-    }
-
-    void write(const char *data, std::size_t length) {
-        output_.write(data, static_cast<std::streamsize>(length));
-        if (!output_) {
-            throw std::runtime_error("Cannot write uploaded file: " + destination_.string());
-        }
-    }
-
-    void commit() {
-        output_.close();
-        if (!output_) {
-            throw std::runtime_error("Cannot finish uploaded file: " + destination_.string());
-        }
-
-        std::error_code error;
-        fs::rename(temporary_, destination_, error);
-        if (error) {
-            throw std::runtime_error("Cannot save uploaded file: " + destination_.string());
-        }
-        committed_ = true;
-    }
-
-  private:
-    fs::path temporary_;
-    fs::path destination_;
-    std::ofstream output_;
-    bool committed_ = false;
-};
 
 // Receives the events of one multipart/form-data request. Only the current
 // UploadPart and the multipart parser's boundary window are ever in memory.
 class UploadWriter {
-  public:
-    explicit UploadWriter(fs::path directory) : directory_(std::move(directory)) {}
+public:
+    UploadWriter(const Storage &storage, const fs::path &directory)
+        : storage_(storage), directory_(directory), current_part_(), uploaded_count_(0) {}
 
     UploadWriter(const UploadWriter &) = delete;
     UploadWriter &operator=(const UploadWriter &) = delete;
+    UploadWriter(UploadWriter &&) = delete;
+    UploadWriter &operator=(UploadWriter &&) = delete;
+    ~UploadWriter() = default;
 
     bool begin_part(const httplib::FormData &part) {
         finish_part();
@@ -1890,25 +2537,27 @@ class UploadWriter {
         }
 
         const auto name = sanitized_upload_name(part.filename);
-        if (!name) throw BadRequestError("Invalid upload filename: " + part.filename);
+        if (!name)
+            throw BadRequestError("Invalid upload filename: " + part.filename);
 
         const auto destination = directory_ / *name;
-        std::error_code error;
-        if (fs::is_directory(destination, error)) {
+        if (fs::is_directory(storage_.status(destination))) {
             throw BadRequestError("Cannot overwrite a directory: " + *name);
         }
 
-        current_part_.emplace(temporary_path(), destination);
+        current_part_.emplace(storage_, destination);
         return true;
     }
 
     bool write_part(const char *data, std::size_t length) {
-        if (current_part_) current_part_->write(data, length);
+        if (current_part_)
+            current_part_->write(std::string_view(data, length));
         return true;
     }
 
     void finish_part() {
-        if (!current_part_) return;
+        if (!current_part_)
+            return;
         current_part_->commit();
         current_part_.reset();
         ++uploaded_count_;
@@ -1916,69 +2565,77 @@ class UploadWriter {
 
     [[nodiscard]] std::int64_t uploaded_count() const noexcept { return uploaded_count_; }
 
-  private:
-    fs::path temporary_path() const {
-        return directory_ /
-               std::format("{}{}.part", upload_temporary_prefix, new_uuid());
-    }
-
+private:
+    const Storage &storage_;
     fs::path directory_;
-    std::optional<UploadPart> current_part_;
-    std::int64_t uploaded_count_ = 0;
+    std::optional<TemporaryFile> current_part_;
+    std::int64_t uploaded_count_;
 };
 
 // ---------------------------------------------------------------------------
 // Directory listing
 // ---------------------------------------------------------------------------
 
-bool is_sidecar_metadata_file(const fs::path &entry) {
-    std::error_code error;
-    if (!fs::is_regular_file(entry, error)) return false;
-    const auto name = entry.string();
-    if (!name.ends_with(".json")) return false;
-    return fs::is_regular_file(fs::path(name.substr(0, name.size() - 5)), error);
+// The path can differ from the displayed name when an entry is a symlink.
+struct ListingEntry {
+    std::string name;
+    fs::path path;
+    fs::file_status status;
+};
+
+std::vector<ListingEntry> listing_entries(const Storage &storage, const fs::path &directory) {
+    std::vector<ListingEntry> entries;
+    for (const auto &entry : storage.list(directory)) {
+        const auto name = entry.name.string();
+        if (name.starts_with(temporary_file_prefix))
+            continue;
+        auto path = directory / entry.name;
+        auto status = entry.status;
+        if (fs::is_symlink(status)) {
+            // A dangling or unreadable symlink can still appear in the listing.
+            try {
+                if (const auto resolved = storage.canonical(path)) {
+                    status = storage.status(*resolved);
+                    path = *resolved;
+                }
+            } catch (const std::exception &) {
+                // Accessing the link itself will report the underlying error.
+            }
+        }
+        entries.push_back({name, std::move(path), status});
+    }
+
+    std::ranges::stable_sort(entries, [](const ListingEntry &left, const ListingEntry &right) {
+        const auto left_is_directory = fs::is_directory(left.status);
+        const auto right_is_directory = fs::is_directory(right.status);
+        if (left_is_directory != right_is_directory)
+            return left_is_directory;
+        return ascii_lower(left.name) < ascii_lower(right.name);
+    });
+    return entries;
 }
 
-const std::set<std::string_view> &likely_text_extensions() {
-    static const std::set<std::string_view> extensions{
-        "txt", "text", "md",  "rst", "log", "csv",  "tsv", "jsonl", "ini", "cfg",
-        "conf", "toml", "yaml", "yml", "xml", "html", "css", "py",    "js",  "ts",
-        "tsx",  "jsx",  "c",   "cc",  "cpp", "h",    "hpp", "java",  "go",  "rs",
-        "sh",   "bat",  "ps1", "sql",
-    };
-    return extensions;
+bool has_raster_extension(const std::string &entry_name) {
+    const auto extension = ascii_lower(fs::path(entry_name).extension().string());
+    return extension == ".png" || extension == ".jpg" || extension == ".jpeg" ||
+           extension == ".webp" || extension == ".gif";
 }
 
 bool has_text_extension(const std::string &entry_name) {
+    static const std::set<std::string_view> extensions{
+        "txt", "text", "md",   "rst",  "log", "csv", "tsv", "json", "jsonl", "ini",
+        "cfg", "conf", "toml", "yaml", "yml", "xml", "htm", "html", "xhtml", "svg",
+        "css", "py",   "js",   "mjs",  "ts",  "tsx", "jsx", "c",    "cc",    "cpp",
+        "h",   "hpp",  "java", "go",   "rs",  "sh",  "bat", "ps1",  "sql",
+    };
     const auto dot = entry_name.rfind('.');
-    if (dot == std::string::npos) return true;
-    return likely_text_extensions().contains(ascii_lower(entry_name.substr(dot + 1)));
+    return dot == std::string::npos || extensions.contains(ascii_lower(entry_name.substr(dot + 1)));
 }
 
-// Reads only the first bytes: enough to classify a file for the listing without
-// decoding every image on the page.
-bool has_raster_signature(const fs::path &path) {
-    std::ifstream input(path, std::ios::binary);
-    if (!input) return false;
-    std::array<char, 16> header{};
-    input.read(header.data(), static_cast<std::streamsize>(header.size()));
-    const auto read = static_cast<std::size_t>(input.gcount());
-    return sniff_raster_format(std::string_view(header.data(), read)).has_value();
-}
-
-// What a row shows, decided once so the row markup stays a single statement.
 struct EntryBadge {
     std::string css_class;
     std::string text;
 };
-
-EntryBadge sidecar_badge(const AnnotationStatus &status) {
-    if (status.count > 0) {
-        return {"badge-sidecar", std::format("sidecar · {} annotation{}", status.count,
-                                              status.count == 1 ? "" : "s")};
-    }
-    return {"badge-sidecar", "sidecar"};
-}
 
 void replace_marker(std::string &text, std::string_view marker, std::string_view value) {
     if (const auto position = text.find(marker); position != std::string::npos) {
@@ -2005,124 +2662,89 @@ std::string render_api_docs(std::string_view docs, bool sidecar_writable) {
 std::string render_text_page(bool sidecar_writable) {
     std::string page(assets::text_page);
     replace_marker(page, "/* API_DOCS_STYLE */", assets::api_docs_style);
-    replace_marker(page, "<!-- API_DOCS -->", render_api_docs(assets::text_api_docs, sidecar_writable));
+    replace_marker(page, "<!-- API_DOCS -->",
+                   render_api_docs(assets::text_api_docs, sidecar_writable));
     return page;
 }
 
 std::string render_image_page(bool sidecar_writable) {
     std::string page(assets::image_page);
     replace_marker(page, "/* API_DOCS_STYLE */", assets::api_docs_style);
-    replace_marker(page, "<!-- API_DOCS -->", render_api_docs(assets::image_api_docs, sidecar_writable));
+    replace_marker(page, "<!-- API_DOCS -->",
+                   render_api_docs(assets::image_api_docs, sidecar_writable));
     return page;
 }
 
 std::string render_directory_listing(AppState &state, std::string_view raw_uri_path,
                                      const fs::path &filesystem_path) {
-    const auto components = uri_path_components(raw_uri_path);
+    const auto components = uri_path_components(raw_uri_path).value();
     const std::string display_path = raw_uri_path.empty() ? "/" : std::string(raw_uri_path);
     const auto &root_path = state.root_path();
 
     std::string rows;
-    std::string annotated_items;
-    std::int64_t annotated_file_count = 0;
 
     if (!components.empty()) {
         const std::vector<std::string> parent(components.begin(), components.end() - 1);
-        rows += std::format(
-            "<li><div class='entry'><a href='{}' class='name'>../</a>"
-            "<span class='badge badge-dir'>up</span></div></li>\n",
-            uri_path_from_components(parent, true));
+        rows += std::format("<li><div class='entry'><a href='{}' class='name'>../</a>"
+                            "<span class='badge badge-dir'>up</span></div></li>\n",
+                            uri_path_from_components(parent, true));
     }
 
-    std::vector<fs::directory_entry> entries(fs::directory_iterator(filesystem_path),
-                                             fs::directory_iterator{});
-    // Directories first, then names case-insensitively.
-    std::ranges::stable_sort(
-        entries, [](const fs::directory_entry &left, const fs::directory_entry &right) {
-            std::error_code left_error;
-            std::error_code right_error;
-            const auto left_is_directory = left.is_directory(left_error);
-            const auto right_is_directory = right.is_directory(right_error);
-            if (left_is_directory != right_is_directory) return left_is_directory;
-            return ascii_lower(left.path().filename().string()) <
-                   ascii_lower(right.path().filename().string());
-        });
+    const auto entries = listing_entries(state.storage(), filesystem_path);
+    std::set<std::string_view> file_names;
+    for (const auto &entry : entries) {
+        if (fs::is_regular_file(entry.status))
+            file_names.insert(entry.name);
+    }
 
     for (const auto &entry : entries) {
-        const auto entry_path = entry.path();
-        const auto entry_name = entry_path.filename().string();
-        if (is_upload_temporary_name(entry_name)) continue;
-        std::error_code error;
-        const auto is_directory = entry.is_directory(error);
-        const auto is_sidecar = is_sidecar_metadata_file(entry_path);
+        const auto &entry_name = entry.name;
+        const auto is_directory = fs::is_directory(entry.status);
+        const auto is_file = fs::is_regular_file(entry.status);
 
         auto entry_components = components;
         entry_components.push_back(entry_name);
         const auto href = uri_path_from_components(entry_components, is_directory);
         const auto annotate_href = std::format("/annotate?path={}", percent_encode(href));
 
-        // The sidecar row describes the source file's annotations, not a
-        // sidecar for the sidecar itself.
-        const auto source_path =
-            is_sidecar
-                ? fs::path(entry_path.string().substr(0, entry_path.string().size() - 5))
-                : entry_path;
-        const auto status = is_directory ? AnnotationStatus{} : state.annotation_status(source_path);
+        const auto is_sidecar =
+            is_file && entry_name.ends_with(sidecar_suffix) &&
+            file_names.contains(
+                std::string_view(entry_name).substr(0, entry_name.size() - sidecar_suffix.size()));
+        // Annotation storage follows the source's resolved path when it is a symlink.
+        const auto has_sidecar =
+            is_file && entry.path.parent_path() == filesystem_path &&
+            file_names.contains(entry.path.filename().string().append(sidecar_suffix));
 
         EntryBadge badge;
         if (is_directory) {
             badge = {"badge-dir", "directory"};
         } else if (is_sidecar) {
-            badge = sidecar_badge(status);
-        } else if (status.count > 0) {
-            badge = {"badge-annotated", std::format("annotated · {}", status.count)};
-        } else if (has_raster_signature(entry_path)) {
+            badge = {"badge-sidecar", "sidecar"};
+        } else if (is_file && state.has_memory_annotations(entry.path)) {
+            badge = {"badge-annotated", "annotations in memory"};
+        } else if (has_sidecar) {
+            badge = {"badge-annotated", "has sidecar"};
+        } else if (is_file && has_raster_extension(entry_name)) {
             badge = {"badge-image", "image · annotate"};
-        } else if (has_text_extension(entry_name)) {
+        } else if (is_file && has_text_extension(entry_name)) {
             badge = {"badge-text", "annotate"};
         } else {
             badge = {"badge-file", "file"};
         }
 
-        if (!is_directory && !is_sidecar && status.count > 0) {
-            ++annotated_file_count;
-            annotated_items += std::format(
-                "<li><a href='{}'>{}</a> <span class='count'>— {} annotation{}</span></li>",
-                annotate_href, html_escape(entry_name), status.count,
-                status.count == 1 ? "" : "s");
-        }
-
         const auto row_href = is_directory ? href : annotate_href;
-        const auto download_link =
-            is_directory
-                ? std::string{}
-                : std::format("<a class='download' href='{}' download>Download</a>", href);
-        rows += std::format(
-            "<li><div class='entry'><a href='{}' class='name'>{}</a> "
-            "<span class='badge {}'>{}</span>{}</div></li>\n",
-            row_href, html_escape(entry_name + (is_directory ? "/" : "")), badge.css_class,
-            html_escape(badge.text), download_link);
-    }
-
-    std::string annotated_summary;
-    if (annotated_file_count > 0) {
-        annotated_summary = std::format(
-            "<p><strong>{} annotated file{} in this directory{}:</strong></p><ul>{}</ul>",
-            annotated_file_count, annotated_file_count == 1 ? "" : "s",
-            state.sidecar_writable() ? "" : " (in memory for this run)", annotated_items);
-    } else {
-        annotated_summary = state.sidecar_writable()
-                                ? "<p>No files in this directory are annotated yet.</p>"
-                                : "<p>No files in this directory have annotations yet.</p>";
-    }
-    if (!state.sidecar_writable()) {
-        annotated_summary +=
-            "<p>Existing <code>.json</code> sidecars are read but not modified in this run; "
-            "new annotations live in memory only.</p>";
+        const auto open_link = is_directory
+                                   ? std::string{}
+                                   : std::format("<a class='file-action' href='{}'>Open</a>", href);
+        rows += std::format("<li><div class='entry'><a href='{}' class='name'>{}</a> "
+                            "<span class='badge {}'>{}</span>{}</div></li>\n",
+                            row_href, html_escape(entry_name + (is_directory ? "/" : "")),
+                            badge.css_class, html_escape(badge.text), open_link);
     }
 
     return std::format(assets::directory_page, html_escape(display_path),
-                       html_escape(root_path.string()), rows, annotated_summary,
+                       html_escape(root_path.string()), rows,
                        render_api_docs(assets::directory_api_docs, state.sidecar_writable()),
                        assets::api_docs_style);
 }
@@ -2137,18 +2759,11 @@ std::string render_error_page(std::string_view title, std::string_view message) 
 
 void handle_annotation_view(AppState &state, const std::string &document_path,
                             httplib::Response &response) {
-    const auto filesystem_path = state.filesystem_path_from_uri_path(document_path);
-    std::error_code error;
-    if (!filesystem_path || !fs::exists(*filesystem_path, error)) {
-        throw RequestNotFoundError("File not found: " + document_path);
-    }
-    if (fs::is_directory(*filesystem_path, error)) {
-        throw BadRequestError("Path is a directory: " + document_path);
-    }
+    const auto filesystem_path = state.require_existing_file(document_path);
 
     std::optional<LoadedDocument> document;
     try {
-        document = load_document(*filesystem_path);
+        document = load_document(state.storage(), filesystem_path);
     } catch (const UnsupportedFileError &unsupported) {
         send_html(response, render_error_page("Cannot annotate this file", unsupported.what()),
                   http_bad_request);
@@ -2175,22 +2790,27 @@ void handle_get(AppState &state, const httplib::Request &request, httplib::Respo
             return;
         }
 
-        if (target.path == "/annotate") {
+        if (target.path == annotate_route) {
             handle_annotation_view(state, first_query_value(target.query, "path").value_or("/"),
                                    response);
             return;
         }
 
         const auto filesystem_path = state.filesystem_path_from_uri_path(target.path);
-        std::error_code error;
-        if (!filesystem_path || !fs::exists(*filesystem_path, error)) {
+        const auto &storage = state.storage();
+        const auto info =
+            filesystem_path ? storage.stat(*filesystem_path)
+                            : FileInfo{fs::file_status(fs::file_type::not_found), std::nullopt};
+        if (!fs::exists(info.status))
             throw RequestNotFoundError("Not found");
-        }
-        if (fs::is_directory(*filesystem_path, error)) {
+        if (fs::is_directory(info.status)) {
             send_html(response, render_directory_listing(state, target.path, *filesystem_path));
             return;
         }
-        send_file(response, *filesystem_path);
+        if (!fs::is_regular_file(info.status))
+            throw BadRequestError("Path is not a regular file");
+
+        send_file(storage, response, *filesystem_path, info.size);
     });
 }
 
@@ -2203,12 +2823,14 @@ std::string read_annotation_body(const httplib::ContentReader &content_reader) {
         body.append(data, length);
         return true;
     });
-    if (!read_ok) throw BadRequestError("Cannot read the request body");
+    if (!read_ok)
+        throw BadRequestError("Cannot read the request body");
     return body;
 }
 
 json parse_annotation_payload(std::string_view body) {
-    if (body.empty()) return json::object();
+    if (body.empty())
+        return json::object();
 
     json payload;
     try {
@@ -2222,35 +2844,36 @@ json parse_annotation_payload(std::string_view body) {
     return payload;
 }
 
-void handle_upload(AppState &state, const RequestTarget &target,
-                   const httplib::Request &request, httplib::Response &response,
-                   const httplib::ContentReader &content_reader) {
+void handle_upload(AppState &state, const RequestTarget &target, const httplib::Request &request,
+                   httplib::Response &response, const httplib::ContentReader &content_reader) {
     if (!request.is_multipart_form_data()) {
         throw BadRequestError("Uploads must use multipart/form-data");
     }
 
-    const auto directory_path = state.filesystem_path_from_uri_path(target.path);
-    std::error_code error;
-    if (!directory_path || !fs::is_directory(*directory_path, error)) {
+    const auto components = uri_path_components(target.path);
+    const auto directory_path = components ? state.filesystem_path(*components) : std::nullopt;
+    const auto &storage = state.storage();
+    if (!directory_path || !fs::is_directory(storage.status(*directory_path))) {
         throw RequestNotFoundError("Upload directory not found: " + target.path);
     }
 
-    UploadWriter writer(*directory_path);
-    const bool read_ok = content_reader(
-        [&writer](const httplib::FormData &part) { return writer.begin_part(part); },
-        [&writer](const char *data, std::size_t length) {
-            return writer.write_part(data, length);
-        });
-    if (!read_ok) throw BadRequestError("Malformed or incomplete multipart upload");
+    UploadWriter writer(storage, *directory_path);
+    const bool read_ok =
+        content_reader([&writer](const httplib::FormData &part) { return writer.begin_part(part); },
+                       [&writer](const char *data, std::size_t length) {
+                           return writer.write_part(data, length);
+                       });
+    if (!read_ok)
+        throw BadRequestError("Malformed or incomplete multipart upload");
 
     writer.finish_part();
-    if (writer.uploaded_count() == 0) throw BadRequestError("No files were uploaded");
+    if (writer.uploaded_count() == 0)
+        throw BadRequestError("No files were uploaded");
 
     // Redirect back to the directory, so a browser form submission ends on the
     // refreshed listing instead of a blank result page.
     response.status = http_see_other;
-    response.set_header(
-        "Location", uri_path_from_filesystem_path(state.root_path(), *directory_path));
+    response.set_header("Location", uri_path_from_components(*components, true));
 }
 
 void handle_post(AppState &state, const httplib::Request &request, httplib::Response &response,
@@ -2272,6 +2895,55 @@ void handle_post(AppState &state, const httplib::Request &request, httplib::Resp
         const auto payload = parse_annotation_payload(read_annotation_body(content_reader));
         send_json(response, is_text ? state.mutate_text(document_path, payload)
                                     : state.mutate_image(document_path, payload));
+    });
+}
+
+void handle_mkcol(const AppState &state, const httplib::Request &request,
+                  httplib::Response &response, const httplib::ContentReader &reader) {
+    respond(response, [&] {
+        auto has_body = request.get_header_value_u64("Content-Length") > 0;
+        if (!has_body && request.has_header("Transfer-Encoding")) {
+            const auto read_ok = reader([&has_body](const char *, std::size_t length) {
+                has_body = length > 0;
+                return !has_body;
+            });
+            if (!read_ok && !has_body)
+                throw BadRequestError("Cannot read MKCOL request body");
+        }
+        if (has_body) {
+            response.set_header("Connection", "close");
+            throw HttpError(http_unsupported_media_type, "MKCOL requires an empty request body");
+        }
+
+        const auto target = split_request_target(request.target);
+        auto components = uri_path_components(target.path);
+        if (!components)
+            throw BadRequestError("Invalid directory path: " + target.path);
+
+        const auto uri = uri_path_from_components(*components);
+        if (uri == "/" || uri == annotate_route || uri == text_annotations_route ||
+            uri == image_annotations_route) {
+            response.set_header("Allow", uri == "/" ? "GET, HEAD, POST" : "GET, HEAD");
+            throw HttpError(http_method_not_allowed, "Path already exists: " + uri);
+        }
+
+        auto name = std::move(components->back());
+        components->pop_back();
+        const auto parent = state.filesystem_path(*components);
+        const auto &storage = state.storage();
+        if (!parent || !fs::is_directory(storage.status(*parent))) {
+            throw HttpError(http_conflict, "Parent directory does not exist: " + uri);
+        }
+        const auto destination = *parent / name;
+        if (!storage.create_directory(destination)) {
+            const auto status = storage.status(destination, false);
+            response.set_header("Allow",
+                                fs::is_directory(status) ? "GET, HEAD, POST" : "GET, HEAD");
+            throw HttpError(http_method_not_allowed, "Path already exists: " + uri);
+        }
+
+        response.status = http_created;
+        response.set_header("Location", uri + '/');
     });
 }
 
@@ -2301,26 +2973,13 @@ int fail(std::string_view message) {
 httplib::Server *active_server = nullptr;
 
 extern "C" void handle_sigint(int) {
-    if (active_server != nullptr) active_server->stop();
+    if (active_server != nullptr)
+        active_server->stop();
 }
 
-int serve(const std::string &raw_path, const std::string &host, int port, bool sidecar_writable) {
-    const fs::path target = fs::absolute(fs::path(raw_path)).lexically_normal();
-    std::error_code error;
-    if (!fs::exists(target, error)) return fail("Path not found: " + target.string());
-
-    fs::path root;
-    std::string initial_uri_path = "/";
-    if (fs::is_directory(target, error)) {
-        root = target;
-        print_line(std::cout, "Serving directory {}", root.string());
-    } else {
-        root = target.parent_path();
-        initial_uri_path = uri_path_from_components({target.filename().string()});
-        print_line(std::cout, "Serving file {}", target.string());
-    }
-
-    AppState state(root, sidecar_writable);
+int serve(const Storage &storage, const fs::path &root, const std::string &initial_uri_path,
+          const std::string &host, int port, bool sidecar_writable) {
+    AppState state(storage, root, sidecar_writable);
     if (!sidecar_writable) {
         print_line(std::cout, "Sidecars read-only: existing .json files are loaded, new "
                               "annotations are kept in memory for this run");
@@ -2328,6 +2987,7 @@ int serve(const std::string &raw_path, const std::string &host, int port, bool s
 
     httplib::Server server;
     active_server = &server;
+    server.set_tcp_nodelay(true);
     server.set_default_headers({{"Server", server_version}});
     server.set_logger([](const httplib::Request &request, const httplib::Response &response) {
         print_line(std::cout, "[{}] {} - \"{} {}\" {} -", log_timestamp(), request.remote_addr,
@@ -2341,22 +3001,20 @@ int serve(const std::string &raw_path, const std::string &host, int port, bool s
 
     // A 416 is generated by cpp-httplib while validating the Range header, so
     // send_file records the representation length for us to report here.
-    server.set_post_routing_handler(
-        [](const httplib::Request &, httplib::Response &response) {
-            if (response.status != http_range_not_satisfiable) return;
-            const auto *download = response.user_data.get<DownloadSize>("download-size");
-            if (download == nullptr) return;
-            response.set_header("Content-Range",
-                                std::format("bytes */{}", download->bytes));
-        });
+    server.set_post_routing_handler([](const httplib::Request &, httplib::Response &response) {
+        if (response.status != http_range_not_satisfiable)
+            return;
+        const auto *download = response.user_data.get<DownloadSize>("download-size");
+        if (download == nullptr)
+            return;
+        response.set_header("Content-Range", std::format("bytes */{}", download->bytes));
+    });
 
     // HEAD is answered by the GET handler, with the body suppressed by the
-    // library. GET and POST must fall through to real routes: the body is only
-    // read once routing completes, so a pre-routing handler would always see
-    // it empty.
+    // library. POST and MKCOL inspect body framing through registered routes.
     server.set_pre_routing_handler(
         [&state](const httplib::Request &request, httplib::Response &response) {
-            if (request.method == "GET" || request.method == "POST") {
+            if (request.method == "GET" || request.method == "POST" || request.method == "MKCOL") {
                 return httplib::Server::HandlerResponse::Unhandled;
             }
             if (request.method == "HEAD") {
@@ -2370,12 +3028,15 @@ int serve(const std::string &raw_path, const std::string &host, int port, bool s
     server.Get(R"((.*))", [&state](const httplib::Request &request, httplib::Response &response) {
         handle_get(state, request, response);
     });
-    server.Post(
-        R"((.*))",
-        [&state](const httplib::Request &request, httplib::Response &response,
-                 const httplib::ContentReader &content_reader) {
-            handle_post(state, request, response, content_reader);
-        });
+    server.Post(R"((.*))", [&state](const httplib::Request &request, httplib::Response &response,
+                                    const httplib::ContentReader &content_reader) {
+        handle_post(state, request, response, content_reader);
+    });
+    server.CustomRoute("MKCOL", R"((.*))",
+                       [&state](const httplib::Request &request, httplib::Response &response,
+                                const httplib::ContentReader &content_reader) {
+                           handle_mkcol(state, request, response, content_reader);
+                       });
 
     std::signal(SIGINT, handle_sigint);
     std::signal(SIGTERM, handle_sigint);
@@ -2415,16 +3076,75 @@ int main(int argc, char **argv) {
     std::string host = "localhost";
     int port = 8000;
     bool no_sidecar = false;
+    SshOptions ssh{
+        .host = {}, .port = 22, .username = {}, .password = {}, .ed25519_key = {}, .rsa_key = {}};
     app.add_option("path", path,
-                   "UTF-8 text file, raster image, or a directory of them "
-                   "(default: current directory)")
+                   "Relative or absolute file or directory path on the local or SSH host. "
+                   "Relative to the current directory or SSH login directory (default: .)")
         ->capture_default_str();
     app.add_option("--host", host, "Host interface to bind to")->capture_default_str();
     app.add_option("--port", port, "Port to listen on")->capture_default_str();
     app.add_flag("--no-sidecar", no_sidecar,
                  "Read existing .json sidecar files but never write them; keep new "
                  "annotations in memory for this run");
+    const auto ssh_host = app.add_option("--ssh-host", ssh.host, "Serve files from this SSH host");
+    app.add_option("--ssh-port", ssh.port, "SSH server port")
+        ->check(CLI::Range(1U, 65535U))
+        ->capture_default_str()
+        ->needs(ssh_host);
+    app.add_option("--ssh-username", ssh.username, "SSH login username (default: local username)")
+        ->needs(ssh_host);
+    const auto password =
+        app.add_option("--ssh-password", ssh.password, "SSH login password")->needs(ssh_host);
+    const auto ed25519 = app.add_option("--ssh-ed25519-key", ssh.ed25519_key,
+                                        "Path to an unencrypted Ed25519 private key")
+                             ->needs(ssh_host);
+    const auto rsa =
+        app.add_option("--ssh-rsa-key", ssh.rsa_key, "Path to an unencrypted RSA private key")
+            ->needs(ssh_host);
+    password->excludes(ed25519)->excludes(rsa);
+    ed25519->excludes(rsa);
+    const std::string ssh_auth_requirement =
+        "--ssh-host requires exactly one of --ssh-password, --ssh-ed25519-key, or --ssh-rsa-key.";
+    app.footer(ssh_auth_requirement);
 
     CLI11_PARSE(app, argc, argv);
-    return serve(path, host, port, !no_sidecar);
+
+    try {
+        if (ssh_host->count() > 0) {
+            if (ssh.host.empty())
+                return fail("SSH host cannot be empty");
+            if (!ssh.password && !ssh.ed25519_key && !ssh.rsa_key)
+                return fail(ssh_auth_requirement);
+        }
+        const Storage storage(ssh);
+        const fs::path requested_path(path);
+        const auto target = storage.canonical(requested_path);
+        if (!target)
+            return fail("Path not found: " + path);
+        const auto status = storage.status(*target);
+        if (!fs::exists(status))
+            return fail("Path not found: " + path);
+        const auto is_directory = fs::is_directory(status);
+        if (!is_directory && !fs::is_regular_file(status)) {
+            return fail("Path must be a regular file or directory: " + path);
+        }
+
+        // Keep the name supplied on the command line, including a file symlink.
+        const auto file_path = requested_path.has_filename() ? requested_path : *target;
+        const auto parent = file_path.has_parent_path() ? file_path.parent_path() : fs::path(".");
+        const auto root = is_directory ? target : storage.canonical(parent);
+        if (!root)
+            return fail("Directory not found: " + parent.string());
+        const auto initial_uri_path =
+            is_directory ? "/" : uri_path_from_components({file_path.filename().string()});
+
+        if (!ssh.host.empty())
+            print_line(std::cout, "SSH server: {}:{}", ssh.host, ssh.port);
+        print_line(std::cout, "Serving {} {}", is_directory ? "directory" : "file",
+                   target->string());
+        return serve(storage, *root, initial_uri_path, host, port, !no_sidecar);
+    } catch (const std::exception &error) {
+        return fail(error.what());
+    }
 }

@@ -8,13 +8,12 @@
 #   ./build.sh --clean      remove the binary
 #
 # Uses $CXX, defaulting to `c++`: g++ on Linux distros, clang++ on Termux and macOS.
-# Requires a C++20 compiler and the raster-image development packages:
-#   Debian/Ubuntu  sudo apt install libpng-dev libjpeg-dev libwebp-dev libgif-dev
-#   macOS          brew install libpng jpeg-turbo webp giflib
-#   Fedora         sudo dnf install libpng-devel libjpeg-turbo-devel libwebp-devel giflib-devel
-#   Arch           sudo pacman -S libpng libjpeg-turbo libwebp giflib
-#   Termux         pkg install libpng libjpeg-turbo libwebp giflib
-# Every C++ library used here is header-only and vendored under vendor/.
+# Requires a C++20 compiler, pkg-config, libssh 0.11+, and the raster-image development packages:
+#   Debian/Ubuntu  sudo apt install pkg-config libssh-dev libpng-dev libjpeg-dev libwebp-dev libgif-dev
+#   macOS          brew install pkg-config libssh libpng jpeg-turbo webp giflib
+#   Fedora         sudo dnf install pkgconf-pkg-config libssh-devel libpng-devel libjpeg-turbo-devel libwebp-devel giflib-devel
+#   Arch           sudo pacman -S pkgconf libssh libpng libjpeg-turbo libwebp giflib
+#   Termux         pkg install pkg-config libssh libpng libjpeg-turbo libwebp giflib
 
 set -eu
 
@@ -24,7 +23,6 @@ BINARY=txthighlight
 SOURCE=main.cpp
 CXX=${CXX:-c++}
 
-# Unified flags: no -I/-L beyond the vendored headers, no toolchain probing.
 CXXFLAGS="-std=c++20 -Ivendor -Wall -Wextra"
 LINK_LIBS="-pthread -lpng -ljpeg -lwebp -lgif"
 
@@ -59,8 +57,11 @@ case "${1:-}" in
         ;;
 esac
 
+ssh_cflags=$(pkg-config --cflags 'libssh >= 0.11')
+ssh_libs=$(pkg-config --libs 'libssh >= 0.11')
+
 set -x
-"$CXX" $CXXFLAGS $OPT_FLAGS $EXTRA_FLAGS "$SOURCE" -o "$BINARY" $LINK_LIBS
+"$CXX" $CXXFLAGS $OPT_FLAGS $EXTRA_FLAGS $ssh_cflags "$SOURCE" -o "$BINARY" $LINK_LIBS $ssh_libs
 
 { set +x; } 2>/dev/null   # stop tracing before the summary lines
 
