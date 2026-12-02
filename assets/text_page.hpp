@@ -212,6 +212,7 @@ inline constexpr std::string_view text_page =
     }
 
     /* API_DOCS_STYLE */
+    /* COMMENTS_STYLE */
 
     @media (max-width: 40rem) {
       header#topMenu button {
@@ -246,6 +247,10 @@ inline constexpr std::string_view text_page =
   </header>
 
   <main id="document"></main>
+
+  <div class="comments-outer">
+    <!-- COMMENTS_SECTION -->
+  </div>
 
   <details class="api-docs-wrap">
     <summary>REST API for scripts and agents</summary>
@@ -770,6 +775,9 @@ inline constexpr std::string_view text_page =
     });
 
     document.addEventListener('keydown', (event) => {
+      if (event.target.closest?.('#commentsSection')) {
+        return;
+      }
       if (event.key === 'Escape') {
         window.getSelection()?.removeAllRanges();
         transition(Event.clear_active);
@@ -799,6 +807,7 @@ inline constexpr std::string_view text_page =
       docEl.textContent = 'Failed to load file.';
     });
   </script>
+  <!-- COMMENTS_SCRIPT -->
 </body>
 </html>)TXTHTML";
 

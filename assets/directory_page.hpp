@@ -8,7 +8,9 @@ namespace txthighlight::assets {
 // A std::format string: {0} is the listed URI path, {1} the served root
 // directory (both HTML-escaped by the caller), {2} zero or more
 // "<li>...</li>\n" rows that are already escaped, {3} the directory API
-// reference, and {4} its CSS. Literal braces are doubled.
+// reference, {4} its CSS, {5} the comments section CSS, {6} the comments
+// section markup, and {7} the comments section script. Literal braces are
+// doubled.
 inline constexpr std::string_view directory_page =
     R"TXTHTML(<!DOCTYPE html>
 <html lang="en">
@@ -263,6 +265,7 @@ footer p {{
 }}
 
 {4}
+{5}
 
 @media (max-width: 40rem) {{
   :root {{
@@ -313,10 +316,13 @@ to a temporary file and renamed into place when its upload completes.</p>
 original file.</p>
 </footer>
 <hr>
+{6}
+<hr>
 <section class="api-docs-wrap">
 {3}
 </section>
 </main>
+{7}
 </body>
 </html>)TXTHTML";
 

@@ -6,6 +6,7 @@
 
 # Annotation sidecars created by serving this repository
 /*.json
+.txthighlight.json
 *.json.tmp
 
 # Editor and OS noise

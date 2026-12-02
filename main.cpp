@@ -57,6 +57,7 @@
 #include "uuid.h"
 
 #include "assets/api_docs.hpp"
+#include "assets/comments_section.hpp"
 #include "assets/directory_page.hpp"
 #include "assets/error_page.hpp"
 #include "assets/image_page.hpp"
@@ -87,6 +88,7 @@ constexpr const char *server_version = "TextHighlighter/1.2";
 
 constexpr std::string_view text_annotations_route = "/api/annotations/text";
 constexpr std::string_view image_annotations_route = "/api/annotations/image";
+constexpr std::string_view comments_route = "/api/comments";
 constexpr std::string_view annotate_route = "/annotate";
 
 // Downloads are streamed through a provider in 4 MiB buffers while keeping up
@@ -1644,50 +1646,128 @@ const std::string &annotation_id(const ImageAnnotation &annotation) {
 }
 
 // ---------------------------------------------------------------------------
-// Annotation documents
+// Comments and sidecar documents
 //
-// The in-memory types serialize to exactly the JSON the API and the sidecar
-// files use, so there is one canonical shape everywhere.
+// Comments belong to a text file, raster image, or directory as a list without
+// spans or coordinates. The in-memory types serialize to the exact JSON used
+// in sidecar files, so there is one canonical shape everywhere.
 // ---------------------------------------------------------------------------
+
+struct Comment {
+    std::string id;
+    std::string text;
+    Timestamp created_at;
+    Timestamp updated_at;
+};
+
+void to_json(json &output, const Comment &comment) {
+    output = json{{"id", comment.id},
+                  {"text", comment.text},
+                  {"created_at", comment.created_at},
+                  {"updated_at", comment.updated_at}};
+}
+
+void from_json(const json &input, Comment &comment) {
+    comment.id = input.value("id", std::string{});
+    comment.text = input.at("text").get<std::string>();
+    comment.created_at = input.at("created_at").get<Timestamp>();
+    comment.updated_at = input.at("updated_at").get<Timestamp>();
+}
 
 struct TextAnnotationDocument {
     static constexpr std::string_view kind = "text";
 
     std::vector<TextAnnotation> annotations;
+    std::vector<Comment> comments;
 };
 
 void to_json(json &output, const TextAnnotationDocument &document) {
-    output = json{{"kind", TextAnnotationDocument::kind}, {"annotations", document.annotations}};
+    output = json{{"kind", TextAnnotationDocument::kind},
+                  {"annotations", document.annotations},
+                  {"comments", document.comments}};
 }
 
 void from_json(const json &input, TextAnnotationDocument &document) {
     if (input.at("kind").get<std::string>() != TextAnnotationDocument::kind) {
         throw BadRequestError("Expected a text annotation document");
     }
-    document.annotations = input.at("annotations").get<std::vector<TextAnnotation>>();
+    if (!input.contains("annotations") && !input.contains("comments")) {
+        throw BadRequestError("Text sidecar must contain annotations or comments");
+    }
+    document.annotations = input.contains("annotations")
+                               ? input.at("annotations").get<std::vector<TextAnnotation>>()
+                               : std::vector<TextAnnotation>{};
+    document.comments = input.contains("comments")
+                            ? input.at("comments").get<std::vector<Comment>>()
+                            : std::vector<Comment>{};
 }
 
 struct ImageAnnotationDocument {
     static constexpr std::string_view kind = "image";
 
     std::vector<ImageAnnotation> annotations;
+    std::vector<Comment> comments;
 };
 
 void to_json(json &output, const ImageAnnotationDocument &document) {
-    output = json{{"kind", ImageAnnotationDocument::kind}, {"annotations", document.annotations}};
+    output = json{{"kind", ImageAnnotationDocument::kind},
+                  {"annotations", document.annotations},
+                  {"comments", document.comments}};
 }
 
 void from_json(const json &input, ImageAnnotationDocument &document) {
     if (input.at("kind").get<std::string>() != ImageAnnotationDocument::kind) {
         throw BadRequestError("Expected an image annotation document");
     }
-    document.annotations = input.at("annotations").get<std::vector<ImageAnnotation>>();
+    if (!input.contains("annotations") && !input.contains("comments")) {
+        throw BadRequestError("Image sidecar must contain annotations or comments");
+    }
+    document.annotations = input.contains("annotations")
+                               ? input.at("annotations").get<std::vector<ImageAnnotation>>()
+                               : std::vector<ImageAnnotation>{};
+    document.comments = input.contains("comments")
+                            ? input.at("comments").get<std::vector<Comment>>()
+                            : std::vector<Comment>{};
 }
 
-using AnnotationDocument = std::variant<TextAnnotationDocument, ImageAnnotationDocument>;
+struct DirectoryCommentDocument {
+    static constexpr std::string_view kind = "directory";
 
-void to_json(json &output, const AnnotationDocument &document) {
+    std::vector<Comment> comments;
+};
+
+void to_json(json &output, const DirectoryCommentDocument &document) {
+    output = json{{"kind", DirectoryCommentDocument::kind}, {"comments", document.comments}};
+}
+
+void from_json(const json &input, DirectoryCommentDocument &document) {
+    if (input.at("kind").get<std::string>() != DirectoryCommentDocument::kind) {
+        throw BadRequestError("Expected a directory comment document");
+    }
+    document.comments = input.at("comments").get<std::vector<Comment>>();
+}
+
+using SidecarDocument =
+    std::variant<TextAnnotationDocument, ImageAnnotationDocument, DirectoryCommentDocument>;
+
+void to_json(json &output, const SidecarDocument &document) {
     std::visit([&output](const auto &value) { to_json(output, value); }, document);
+}
+
+bool sidecar_has_entries(const TextAnnotationDocument &document) {
+    return !document.annotations.empty() || !document.comments.empty();
+}
+
+bool sidecar_has_entries(const ImageAnnotationDocument &document) {
+    return !document.annotations.empty() || !document.comments.empty();
+}
+
+bool sidecar_has_entries(const DirectoryCommentDocument &document) {
+    return !document.comments.empty();
+}
+
+json comments_response(std::string_view kind, const std::vector<Comment> &comments) {
+    return json{{"kind", kind}, {"comments", comments}};
 }
 
 // ---------------------------------------------------------------------------
@@ -2119,20 +2199,104 @@ std::vector<ImageAnnotation> normalize_image_annotations(std::vector<ImageAnnota
 }
 
 // ---------------------------------------------------------------------------
+// Comment mutations
+// ---------------------------------------------------------------------------
+
+std::string require_comment_text(const json &payload) {
+    auto text = require_string(payload, "text");
+    if (strip(text).empty()) {
+        throw BadRequestError("text must not be empty");
+    }
+    return text;
+}
+
+std::vector<Comment> add_comment(std::vector<Comment> &&comments, const json &payload) {
+    const auto now = Timestamp::now();
+    Comment comment{
+        .id = new_uuid(),
+        .text = require_comment_text(payload),
+        .created_at = now,
+        .updated_at = now,
+    };
+    comments.push_back(std::move(comment));
+    return std::move(comments);
+}
+
+std::vector<Comment> update_comment_entry(const std::vector<Comment> &comments,
+                                          const json &payload) {
+    const auto id = require_identifier(payload);
+    const auto text = require_comment_text(payload);
+    bool found = false;
+    std::vector<Comment> updated;
+    updated.reserve(comments.size());
+    for (const auto &comment : comments) {
+        if (comment.id != id) {
+            updated.push_back(comment);
+            continue;
+        }
+        found = true;
+        Comment changed{
+            .id = comment.id,
+            .text = text,
+            .created_at = comment.created_at,
+            .updated_at = Timestamp::now(),
+        };
+        updated.push_back(std::move(changed));
+    }
+    if (!found) {
+        throw BadRequestError("Unknown comment id: " + id);
+    }
+    return updated;
+}
+
+std::vector<Comment> remove_comment_entry(std::vector<Comment> &&comments, const json &payload) {
+    const auto id = require_identifier(payload);
+    const auto before = comments.size();
+    std::erase_if(comments, [&](const Comment &comment) { return comment.id == id; });
+    if (comments.size() == before) {
+        throw BadRequestError("Unknown comment id: " + id);
+    }
+    return std::move(comments);
+}
+
+std::vector<Comment> apply_comment_mutation(std::vector<Comment> &&comments, const json &payload) {
+    const auto action = payload.value("action", std::string{"none"});
+    if (action == "add") {
+        return add_comment(std::move(comments), payload);
+    }
+    if (action == "update") {
+        return update_comment_entry(comments, payload);
+    }
+    if (action == "remove_id") {
+        return remove_comment_entry(std::move(comments), payload);
+    }
+    throw BadRequestError("Unsupported action for comments: " + action);
+}
+
+// ---------------------------------------------------------------------------
 // Id stability
 //
 // Sidecars are hand-editable, so an entry may arrive without an id. An id minted
 // while answering a request only exists in that response: the next request would
-// mint a different one, and every update_comment or remove_id would fail with
-// "Unknown highlight id". Minting is therefore always paired with a save, so the
-// ids a client receives are the ids every later lookup compares against.
+// mint a different one, and every update or remove_id would fail with an unknown
+// id error. Minting is therefore always paired with a save, so the ids a client
+// receives are the ids every later lookup compares against.
 // ---------------------------------------------------------------------------
 
-template <class Annotation> [[nodiscard]] bool assign_missing_id(Annotation &annotation) {
-    if (!annotation.id.empty())
+template <class Entry> [[nodiscard]] bool assign_missing_id(Entry &entry) {
+    if (!entry.id.empty())
         return false;
-    annotation.id = new_uuid();
+    entry.id = new_uuid();
     return true;
+}
+
+[[nodiscard]] bool assign_missing_ids(std::vector<Comment> &comments) {
+    bool minted = false;
+    for (auto &comment : comments) {
+        if (assign_missing_id(comment))
+            minted = true;
+    }
+    return minted;
 }
 
 [[nodiscard]] bool assign_missing_ids(TextAnnotationDocument &document) {
@@ -2141,6 +2305,8 @@ template <class Annotation> [[nodiscard]] bool assign_missing_id(Annotation &ann
         if (assign_missing_id(annotation))
             minted = true;
     }
+    if (assign_missing_ids(document.comments))
+        minted = true;
     return minted;
 }
 
@@ -2154,22 +2320,46 @@ template <class Annotation> [[nodiscard]] bool assign_missing_id(Annotation &ann
             },
             annotation);
     }
+    if (assign_missing_ids(document.comments))
+        minted = true;
     return minted;
+}
+
+[[nodiscard]] bool assign_missing_ids(DirectoryCommentDocument &document) {
+    return assign_missing_ids(document.comments);
 }
 
 // ---------------------------------------------------------------------------
 // Sidecar persistence
 //
-// One owner for "<source>.json": reading and atomic replacement. Merely reading
-// a source file never creates a sidecar; only a mutation writes one.
+// One owner for "<source>.json" and "<dir>/.txthighlight.json": reading and
+// atomic replacement. Merely reading a file or directory never creates a
+// sidecar; only a mutation (or minting a missing id) writes one.
 // ---------------------------------------------------------------------------
 
 constexpr std::string_view sidecar_suffix = ".json";
+constexpr std::string_view directory_sidecar_name = ".txthighlight.json";
 
 class SidecarFile {
 public:
-    SidecarFile(const Storage &storage, const fs::path &source_path)
-        : storage_(storage), metadata_path_(source_path.string().append(sidecar_suffix)) {}
+    SidecarFile(const Storage &storage, fs::path &&metadata_path)
+        : storage_(storage), metadata_path_(std::move(metadata_path)) {}
+
+    SidecarFile(const SidecarFile &) = delete;
+    SidecarFile &operator=(const SidecarFile &) = delete;
+    SidecarFile(SidecarFile &&) = default;
+    SidecarFile &operator=(SidecarFile &&) = delete;
+    ~SidecarFile() = default;
+
+    [[nodiscard]] static SidecarFile for_file(const Storage &storage,
+                                              const fs::path &source_path) {
+        return SidecarFile(storage, fs::path(source_path.string().append(sidecar_suffix)));
+    }
+
+    [[nodiscard]] static SidecarFile for_directory(const Storage &storage,
+                                                   const fs::path &directory_path) {
+        return SidecarFile(storage, directory_path / directory_sidecar_name);
+    }
 
     template <class Document> [[nodiscard]] Document load_as() const {
         const auto info = storage_.stat(metadata_path_);
@@ -2184,8 +2374,8 @@ public:
         }
         if (!document.is_object()) {
             throw BadRequestError(std::format(
-                R"(Sidecar must be an object like {{"kind": "{}", "annotations": [...]}}: {})",
-                Document::kind, metadata_path_.string()));
+                R"(Sidecar must be a JSON object with {{"kind": "{}"}}: {})", Document::kind,
+                metadata_path_.string()));
         }
         try {
             return document.get<Document>();
@@ -2197,7 +2387,7 @@ public:
         }
     }
 
-    void save(const AnnotationDocument &document) const {
+    void save(const SidecarDocument &document) const {
         const auto existing = storage_.status(metadata_path_);
         TemporaryFile output(storage_, metadata_path_);
         output.write(json(document).dump(2) + "\n");
@@ -2208,6 +2398,22 @@ private:
     const Storage &storage_;
     fs::path metadata_path_;
 };
+
+struct TextCommentTarget {
+    fs::path path;
+    std::int64_t text_length;
+};
+
+struct ImageCommentTarget {
+    fs::path path;
+};
+
+struct DirectoryCommentTarget {
+    fs::path path;
+};
+
+using CommentTarget =
+    std::variant<TextCommentTarget, ImageCommentTarget, DirectoryCommentTarget>;
 
 // ---------------------------------------------------------------------------
 // AppState
@@ -2238,7 +2444,7 @@ public:
         const std::scoped_lock lock(mutex_);
         const auto found = memory_documents_.find(source_path.string());
         return found != memory_documents_.end() &&
-               std::visit([](const auto &document) { return !document.annotations.empty(); },
+               std::visit([](const auto &document) { return sidecar_has_entries(document); },
                           found->second);
     }
 
@@ -2265,7 +2471,7 @@ public:
         }
 
         std::scoped_lock lock(mutex_);
-        auto annotations = load_annotations<TextAnnotationDocument>(text_path);
+        auto annotations = load_file_sidecar<TextAnnotationDocument>(text_path);
         annotations.annotations = normalize_text_annotations(std::move(annotations.annotations),
                                                              codepoint_length(text->bytes));
         return json(annotations);
@@ -2276,9 +2482,17 @@ public:
         require_raster_image(image_path);
 
         std::scoped_lock lock(mutex_);
-        auto document = load_annotations<ImageAnnotationDocument>(image_path);
+        auto document = load_file_sidecar<ImageAnnotationDocument>(image_path);
         document.annotations = normalize_image_annotations(std::move(document.annotations));
         return json(document);
+    }
+
+    [[nodiscard]] json comments_payload(std::string_view uri_path) {
+        const auto target = resolve_comment_target(uri_path);
+        std::scoped_lock lock(mutex_);
+        return std::visit(
+            [this](const auto &resolved) -> json { return read_target_comments(resolved); },
+            target);
     }
 
     [[nodiscard]] json mutate_text(std::string_view uri_path, const json &payload) {
@@ -2291,7 +2505,7 @@ public:
         const auto text_length = codepoint_length(text->bytes);
 
         std::scoped_lock lock(mutex_);
-        auto document = load_annotations<TextAnnotationDocument>(text_path);
+        auto document = load_file_sidecar<TextAnnotationDocument>(text_path);
         auto annotations = normalize_text_annotations(std::move(document.annotations), text_length);
 
         const auto action = payload.value("action", std::string{"none"});
@@ -2315,8 +2529,9 @@ public:
 
         std::ranges::sort(annotations, {}, annotation_position);
         document.annotations = std::move(annotations);
-        write_annotations(text_path, document);
-        return json(document);
+        const auto response = json(document);
+        write_file_sidecar(text_path, std::move(document));
+        return response;
     }
 
     [[nodiscard]] json mutate_image(std::string_view uri_path, const json &payload) {
@@ -2324,7 +2539,7 @@ public:
         require_raster_image(image_path);
 
         std::scoped_lock lock(mutex_);
-        auto document = load_annotations<ImageAnnotationDocument>(image_path);
+        auto document = load_file_sidecar<ImageAnnotationDocument>(image_path);
         auto annotations = normalize_image_annotations(std::move(document.annotations));
 
         const auto action = payload.value("action", std::string{"none"});
@@ -2347,8 +2562,19 @@ public:
         }
 
         document.annotations = std::move(annotations);
-        write_annotations(image_path, document);
-        return json(document);
+        const auto response = json(document);
+        write_file_sidecar(image_path, std::move(document));
+        return response;
+    }
+
+    [[nodiscard]] json mutate_comments(std::string_view uri_path, const json &payload) {
+        const auto target = resolve_comment_target(uri_path);
+        std::scoped_lock lock(mutex_);
+        return std::visit(
+            [this, &payload](const auto &resolved) -> json {
+                return mutate_target_comments(resolved, payload);
+            },
+            target);
     }
 
     // Resolves a URI path to an existing file, or throws the right error.
@@ -2374,49 +2600,143 @@ private:
         }
     }
 
+    [[nodiscard]] CommentTarget resolve_comment_target(std::string_view uri_path) const {
+        const auto resolved = filesystem_path_from_uri_path(uri_path);
+        const auto status =
+            resolved ? storage_.status(*resolved) : fs::file_status(fs::file_type::not_found);
+        if (!fs::exists(status)) {
+            throw RequestNotFoundError("Path not found: " + std::string(uri_path));
+        }
+        if (fs::is_directory(status)) {
+            return DirectoryCommentTarget{*resolved};
+        }
+        if (!fs::is_regular_file(status)) {
+            throw BadRequestError("Path must be a regular file or directory: " +
+                                  std::string(uri_path));
+        }
+        const auto loaded = load_document(storage_, *resolved);
+        if (const auto *text = std::get_if<TextDocument>(&loaded)) {
+            return TextCommentTarget{*resolved, codepoint_length(text->bytes)};
+        }
+        return ImageCommentTarget{*resolved};
+    }
+
+    [[nodiscard]] json read_target_comments(const TextCommentTarget &target) {
+        auto document = load_file_sidecar<TextAnnotationDocument>(target.path);
+        document.annotations =
+            normalize_text_annotations(std::move(document.annotations), target.text_length);
+        return comments_response(TextAnnotationDocument::kind, document.comments);
+    }
+
+    [[nodiscard]] json read_target_comments(const ImageCommentTarget &target) {
+        auto document = load_file_sidecar<ImageAnnotationDocument>(target.path);
+        document.annotations = normalize_image_annotations(std::move(document.annotations));
+        return comments_response(ImageAnnotationDocument::kind, document.comments);
+    }
+
+    [[nodiscard]] json read_target_comments(const DirectoryCommentTarget &target) {
+        const auto document = load_directory_sidecar(target.path);
+        return json(document);
+    }
+
+    [[nodiscard]] json mutate_target_comments(const TextCommentTarget &target,
+                                              const json &payload) {
+        auto document = load_file_sidecar<TextAnnotationDocument>(target.path);
+        document.annotations =
+            normalize_text_annotations(std::move(document.annotations), target.text_length);
+        document.comments = apply_comment_mutation(std::move(document.comments), payload);
+        const auto response = comments_response(TextAnnotationDocument::kind, document.comments);
+        write_file_sidecar(target.path, std::move(document));
+        return response;
+    }
+
+    [[nodiscard]] json mutate_target_comments(const ImageCommentTarget &target,
+                                              const json &payload) {
+        auto document = load_file_sidecar<ImageAnnotationDocument>(target.path);
+        document.annotations = normalize_image_annotations(std::move(document.annotations));
+        document.comments = apply_comment_mutation(std::move(document.comments), payload);
+        const auto response = comments_response(ImageAnnotationDocument::kind, document.comments);
+        write_file_sidecar(target.path, std::move(document));
+        return response;
+    }
+
+    [[nodiscard]] json mutate_target_comments(const DirectoryCommentTarget &target,
+                                              const json &payload) {
+        auto document = load_directory_sidecar(target.path);
+        document.comments = apply_comment_mutation(std::move(document.comments), payload);
+        const auto response = json(document);
+        write_directory_sidecar(target.path, std::move(document));
+        return response;
+    }
+
     template <class Document>
-    [[nodiscard]] Document read_annotations(const fs::path &source_path) const {
+    [[nodiscard]] Document read_sidecar(const fs::path &target_path,
+                                        const SidecarFile &sidecar) const {
         if (sidecar_writable_)
-            return SidecarFile(storage_, source_path).template load_as<Document>();
+            return sidecar.template load_as<Document>();
 
         // Sidecars stay readable with --no-sidecar: an existing one seeds the
         // in-memory state. After the first mutation, memory is authoritative so
-        // the run sees its own annotations rather than the stale sidecar.
-        const auto found = memory_documents_.find(source_path.string());
+        // the run sees its own edits rather than the stale sidecar.
+        const auto found = memory_documents_.find(target_path.string());
         if (found == memory_documents_.end()) {
-            return SidecarFile(storage_, source_path).template load_as<Document>();
+            return sidecar.template load_as<Document>();
         }
         if (!std::holds_alternative<Document>(found->second)) {
-            throw BadRequestError("Annotations for this path have a different kind: " +
-                                  source_path.string());
+            throw BadRequestError("Sidecar data for this path has a different kind: " +
+                                  target_path.string());
         }
         return std::get<Document>(found->second);
     }
 
     template <class Document>
-    void write_annotations(const fs::path &source_path, Document document) {
+    void write_sidecar(const fs::path &target_path, const SidecarFile &sidecar,
+                       Document &&document) {
         if (sidecar_writable_) {
-            SidecarFile(storage_, source_path).save(AnnotationDocument{std::move(document)});
+            sidecar.save(SidecarDocument{std::forward<Document>(document)});
             return;
         }
-        memory_documents_[source_path.string()] = AnnotationDocument{std::move(document)};
+        memory_documents_[target_path.string()] = SidecarDocument{std::forward<Document>(document)};
     }
 
     // Reads a sidecar and saves it straight back when ids had to be minted, so
     // the ids returned to a client are the ids later mutations look up. A read
     // of an already-identified sidecar writes nothing.
-    template <class Document> [[nodiscard]] Document load_annotations(const fs::path &source_path) {
-        auto document = read_annotations<Document>(source_path);
+    template <class Document>
+    [[nodiscard]] Document load_sidecar(const fs::path &target_path, const SidecarFile &sidecar) {
+        auto document = read_sidecar<Document>(target_path, sidecar);
         if (assign_missing_ids(document))
-            write_annotations(source_path, document);
+            write_sidecar(target_path, sidecar, Document{document});
         return document;
+    }
+
+    template <class Document>
+    [[nodiscard]] Document load_file_sidecar(const fs::path &source_path) {
+        return load_sidecar<Document>(source_path, SidecarFile::for_file(storage_, source_path));
+    }
+
+    template <class Document>
+    void write_file_sidecar(const fs::path &source_path, Document &&document) {
+        write_sidecar(source_path, SidecarFile::for_file(storage_, source_path),
+                      std::forward<Document>(document));
+    }
+
+    [[nodiscard]] DirectoryCommentDocument load_directory_sidecar(const fs::path &directory_path) {
+        return load_sidecar<DirectoryCommentDocument>(
+            directory_path, SidecarFile::for_directory(storage_, directory_path));
+    }
+
+    void write_directory_sidecar(const fs::path &directory_path,
+                                 DirectoryCommentDocument &&document) {
+        write_sidecar(directory_path, SidecarFile::for_directory(storage_, directory_path),
+                      std::move(document));
     }
 
     const Storage &storage_;
     mutable std::mutex mutex_;
     fs::path root_path_;
     bool sidecar_writable_;
-    std::map<std::string, AnnotationDocument> memory_documents_;
+    std::map<std::string, SidecarDocument> memory_documents_;
 };
 
 // ---------------------------------------------------------------------------
@@ -2645,12 +2965,14 @@ void replace_marker(std::string &text, std::string_view marker, std::string_view
 
 std::string render_sidecar_note(bool sidecar_writable) {
     return sidecar_writable
-               ? "Sidecars are enabled: annotations are saved next to each source file as "
-                 "<code>&lt;file&gt;.json</code>; the source file itself is never modified."
+               ? "Sidecars are enabled: annotations and comments are saved in "
+                 "<code>&lt;file&gt;.json</code> next to each source file and "
+                 "<code>&lt;dir&gt;/.txthighlight.json</code> inside each directory; source "
+                 "files are never modified."
                : "<strong>Sidecars are read-only (<code>--no-sidecar</code>):</strong> "
-                 "existing <code>.json</code> files are loaded, but new annotations are kept "
-                 "in memory only and disappear when this server stops. No <code>.json</code> "
-                 "file is written.";
+                 "existing sidecar <code>.json</code> files are loaded, but new annotations "
+                 "and comments are kept in memory only and disappear when this server stops. "
+                 "No sidecar file is written.";
 }
 
 std::string render_api_docs(std::string_view docs, bool sidecar_writable) {
@@ -2659,19 +2981,31 @@ std::string render_api_docs(std::string_view docs, bool sidecar_writable) {
     return rendered;
 }
 
+std::string render_comments_section(std::string_view path_source) {
+    std::string rendered(assets::comments_section);
+    replace_marker(rendered, "<!-- COMMENTS_PATH_SOURCE -->", path_source);
+    return rendered;
+}
+
 std::string render_text_page(bool sidecar_writable) {
     std::string page(assets::text_page);
     replace_marker(page, "/* API_DOCS_STYLE */", assets::api_docs_style);
+    replace_marker(page, "/* COMMENTS_STYLE */", assets::comments_style);
+    replace_marker(page, "<!-- COMMENTS_SECTION -->", render_comments_section("query"));
     replace_marker(page, "<!-- API_DOCS -->",
                    render_api_docs(assets::text_api_docs, sidecar_writable));
+    replace_marker(page, "<!-- COMMENTS_SCRIPT -->", assets::comments_script);
     return page;
 }
 
 std::string render_image_page(bool sidecar_writable) {
     std::string page(assets::image_page);
     replace_marker(page, "/* API_DOCS_STYLE */", assets::api_docs_style);
+    replace_marker(page, "/* COMMENTS_STYLE */", assets::comments_style);
+    replace_marker(page, "<!-- COMMENTS_SECTION -->", render_comments_section("query"));
     replace_marker(page, "<!-- API_DOCS -->",
                    render_api_docs(assets::image_api_docs, sidecar_writable));
+    replace_marker(page, "<!-- COMMENTS_SCRIPT -->", assets::comments_script);
     return page;
 }
 
@@ -2708,9 +3042,11 @@ std::string render_directory_listing(AppState &state, std::string_view raw_uri_p
         const auto annotate_href = std::format("/annotate?path={}", percent_encode(href));
 
         const auto is_sidecar =
-            is_file && entry_name.ends_with(sidecar_suffix) &&
-            file_names.contains(
-                std::string_view(entry_name).substr(0, entry_name.size() - sidecar_suffix.size()));
+            is_file &&
+            (entry_name == directory_sidecar_name ||
+             (entry_name.ends_with(sidecar_suffix) &&
+              file_names.contains(std::string_view(entry_name)
+                                      .substr(0, entry_name.size() - sidecar_suffix.size()))));
         // Annotation storage follows the source's resolved path when it is a symlink.
         const auto has_sidecar =
             is_file && entry.path.parent_path() == filesystem_path &&
@@ -2746,7 +3082,8 @@ std::string render_directory_listing(AppState &state, std::string_view raw_uri_p
     return std::format(assets::directory_page, html_escape(display_path),
                        html_escape(root_path.string()), rows,
                        render_api_docs(assets::directory_api_docs, state.sidecar_writable()),
-                       assets::api_docs_style);
+                       assets::api_docs_style, assets::comments_style,
+                       render_comments_section("pathname"), assets::comments_script);
 }
 
 std::string render_error_page(std::string_view title, std::string_view message) {
@@ -2787,6 +3124,12 @@ void handle_get(AppState &state, const httplib::Request &request, httplib::Respo
         if (target.path == image_annotations_route) {
             const auto document_path = first_query_value(target.query, "path").value_or("/");
             send_json(response, state.image_annotations_payload(document_path));
+            return;
+        }
+
+        if (target.path == comments_route) {
+            const auto document_path = first_query_value(target.query, "path").value_or("/");
+            send_json(response, state.comments_payload(document_path));
             return;
         }
 
@@ -2882,17 +3225,23 @@ void handle_post(AppState &state, const httplib::Request &request, httplib::Resp
     respond(response, [&] {
         const bool is_text = target.path == text_annotations_route;
         const bool is_image = target.path == image_annotations_route;
-        if (!is_text && !is_image) {
+        const bool is_comments = target.path == comments_route;
+        if (!is_text && !is_image && !is_comments) {
             handle_upload(state, target, request, response, content_reader);
             return;
         }
 
         if (request.is_multipart_form_data()) {
-            throw BadRequestError("Annotation requests must be JSON, not multipart/form-data");
+            throw BadRequestError(
+                "Annotation and comment requests must be JSON, not multipart/form-data");
         }
 
         const auto document_path = first_query_value(target.query, "path").value_or("/");
         const auto payload = parse_annotation_payload(read_annotation_body(content_reader));
+        if (is_comments) {
+            send_json(response, state.mutate_comments(document_path, payload));
+            return;
+        }
         send_json(response, is_text ? state.mutate_text(document_path, payload)
                                     : state.mutate_image(document_path, payload));
     });
@@ -2922,8 +3271,8 @@ void handle_mkcol(const AppState &state, const httplib::Request &request,
 
         const auto uri = uri_path_from_components(*components);
         if (uri == "/" || uri == annotate_route || uri == text_annotations_route ||
-            uri == image_annotations_route) {
-            response.set_header("Allow", uri == "/" ? "GET, HEAD, POST" : "GET, HEAD");
+            uri == image_annotations_route || uri == comments_route) {
+            response.set_header("Allow", uri == annotate_route ? "GET, HEAD" : "GET, HEAD, POST");
             throw HttpError(http_method_not_allowed, "Path already exists: " + uri);
         }
 
@@ -2982,7 +3331,7 @@ int serve(const Storage &storage, const fs::path &root, const std::string &initi
     AppState state(storage, root, sidecar_writable);
     if (!sidecar_writable) {
         print_line(std::cout, "Sidecars read-only: existing .json files are loaded, new "
-                              "annotations are kept in memory for this run");
+                              "annotations and comments are kept in memory for this run");
     }
 
     httplib::Server server;
@@ -3086,7 +3435,7 @@ int main(int argc, char **argv) {
     app.add_option("--port", port, "Port to listen on")->capture_default_str();
     app.add_flag("--no-sidecar", no_sidecar,
                  "Read existing .json sidecar files but never write them; keep new "
-                 "annotations in memory for this run");
+                 "annotations and comments in memory for this run");
     const auto ssh_host = app.add_option("--ssh-host", ssh.host, "Serve files from this SSH host");
     app.add_option("--ssh-port", ssh.port, "SSH server port")
         ->check(CLI::Range(1U, 65535U))

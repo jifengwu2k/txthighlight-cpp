@@ -161,7 +161,7 @@ inline constexpr std::string_view image_page =
     }
 
     main {
-      padding: 0.75rem max(0.5rem, env(safe-area-inset-left)) 2rem
+      padding: 0.75rem max(0.5rem, env(safe-area-inset-left)) 1rem
         max(0.5rem, env(safe-area-inset-right));
     }
 
@@ -292,6 +292,12 @@ inline constexpr std::string_view image_page =
     }
 
     /* API_DOCS_STYLE */
+    /* COMMENTS_STYLE */
+
+    .comments-outer {
+      padding: 0 max(0.5rem, env(safe-area-inset-right)) 0
+        max(0.5rem, env(safe-area-inset-left));
+    }
 
     @media (max-width: 48rem) {
       .group + .group {
@@ -375,6 +381,10 @@ inline constexpr std::string_view image_page =
       <figcaption id="caption">Annotations are stored beside the image; the image file is never modified.</figcaption>
     </figure>
   </main>
+
+  <div class="comments-outer">
+    <!-- COMMENTS_SECTION -->
+  </div>
 
   <details class="api-docs-wrap">
     <summary>REST API for scripts and agents</summary>
@@ -1750,6 +1760,7 @@ inline constexpr std::string_view image_page =
       window.alert(error.message);
     });
   </script>
+  <!-- COMMENTS_SCRIPT -->
 </body>
 </html>)TXTHTML";
 

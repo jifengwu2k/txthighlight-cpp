@@ -60,6 +60,8 @@ inline constexpr std::string_view directory_api_docs =
     <tr><td><code>POST</code></td><td><code>/subdir/</code></td><td>Upload one or more files with <code>multipart/form-data</code>; answers <code>303 See Other</code> back to the directory.</td></tr>
     <tr><td><code>MKCOL</code></td><td><code>/subdir/new-folder/</code></td><td>Create one directory with an empty request body. Answers <code>201 Created</code> with the directory URL in <code>Location</code>.</td></tr>
     <tr><td><code>GET</code></td><td><code>/annotate?path=%2Fnotes.txt</code></td><td>Annotation UI for one file: text or image, chosen from the file's content.</td></tr>
+    <tr><td><code>GET</code></td><td><code>/api/comments?path=%2Fsubdir%2F</code></td><td>Read comments on a directory, UTF-8 text file, or raster image.</td></tr>
+    <tr><td><code>POST</code></td><td><code>/api/comments?path=%2Fsubdir%2F</code></td><td>Add, modify, or delete comments on a directory, UTF-8 text file, or raster image.</td></tr>
   </tbody>
 </table>
 
@@ -98,10 +100,31 @@ curl -I 'http://127.0.0.1:8000/large.bin'           # size and range support</co
 <p>Send <code>MKCOL</code> to a new path under an existing directory.</p>
 <pre><code>curl -i -X MKCOL 'http://127.0.0.1:8000/subdir/new-folder/'</code></pre>
 
+<h3>Comments</h3>
+<p>
+  Comments have no text span or coordinates and are returned in list order as
+  <code>{"kind": "directory"|"text"|"image", "comments": [...]}</code>. Omitting
+  <code>path</code> targets <code>/</code>.
+</p>
+<table>
+  <thead><tr><th><code>action</code></th><th>Fields</th><th>Effect</th></tr></thead>
+  <tbody>
+    <tr><td><code>add</code></td><td><code>text</code></td><td>Append a non-empty comment.</td></tr>
+    <tr><td><code>update</code></td><td><code>id</code>, <code>text</code></td><td>Replace one comment's text.</td></tr>
+    <tr><td><code>remove_id</code></td><td><code>id</code></td><td>Delete one comment.</td></tr>
+  </tbody>
+</table>
+<pre><code>curl 'http://127.0.0.1:8000/api/comments?path=%2Fsubdir%2F'
+
+curl -X POST 'http://127.0.0.1:8000/api/comments?path=%2Fsubdir%2F' \
+  -H 'Content-Type: application/json' \
+  -d '{"action":"add","text":"Review the files in this folder"}'</code></pre>
+
 <h3>Errors</h3>
 <p>
   <code>{"error": "message"}</code> with <code>400</code> for a malformed
-  multipart body or invalid upload filename, <code>404</code> for a missing
+  multipart body, invalid upload filename, bad comment payload, or unreadable
+  sidecar, <code>404</code> for a missing
   path, <code>405</code> if the MKCOL target already exists, <code>409</code>
   if its parent directory is missing, <code>415</code> for a nonempty MKCOL
   body, <code>416</code> for an unsatisfiable range, and <code>500</code>
@@ -127,8 +150,10 @@ inline constexpr std::string_view text_api_docs =
 <table>
   <thead><tr><th>Method</th><th>Endpoint</th><th>What it does</th></tr></thead>
   <tbody>
-    <tr><td><code>GET</code></td><td><code>/api/annotations/text?path=%2Fnotes.txt</code></td><td>Read highlights and comments in document order.</td></tr>
-    <tr><td><code>POST</code></td><td><code>/api/annotations/text?path=%2Fnotes.txt</code></td><td>Add, remove, or update highlights and comments.</td></tr>
+    <tr><td><code>GET</code></td><td><code>/api/annotations/text?path=%2Fnotes.txt</code></td><td>Read highlights and file comments.</td></tr>
+    <tr><td><code>POST</code></td><td><code>/api/annotations/text?path=%2Fnotes.txt</code></td><td>Add, remove, or update highlights and highlight notes.</td></tr>
+    <tr><td><code>GET</code></td><td><code>/api/comments?path=%2Fnotes.txt</code></td><td>Read file-level comments (no text span).</td></tr>
+    <tr><td><code>POST</code></td><td><code>/api/comments?path=%2Fnotes.txt</code></td><td>Add, modify, or delete file-level comments.</td></tr>
   </tbody>
 </table>
 
@@ -139,7 +164,10 @@ inline constexpr std::string_view text_api_docs =
  "annotations": [{"id": "3d7278a2-…", "start": 0, "end": 10,
                   "comment": "Keep this",
                   "created_at": "2026-11-23T13:00:00Z",
-                  "updated_at": "2026-11-23T13:00:00Z"}]}</code></pre>
+                  "updated_at": "2026-11-23T13:00:00Z"}],
+ "comments": [{"id": "9f1c2b3a-…", "text": "Overall note on this file",
+               "created_at": "2026-12-02T12:00:00Z",
+               "updated_at": "2026-12-02T12:00:00Z"}]}</code></pre>
 
 <h3>Writing</h3>
 <p>
@@ -169,9 +197,27 @@ curl -X POST 'http://127.0.0.1:8000/api/annotations/text?path=%2Fnotes.txt' \
 <h3>Fields</h3>
 <ul>
   <li><code>start</code>, <code>end</code>: half-open character (Unicode codepoint) offsets, not bytes or UTF-16 units.</li>
-  <li><code>comment</code>: free text, may be empty.</li>
+  <li><code>comment</code>: free text on a highlight, may be empty.</li>
   <li><code>created_at</code>, <code>updated_at</code>: ISO-8601 UTC, e.g. <code>2026-11-23T13:00:00Z</code>.</li>
 </ul>
+
+<h3>Comments</h3>
+<p>
+  <code>/api/comments?path=%2Fnotes.txt</code> reads and edits the file's
+  <code>comments</code> list (without text spans), answering
+  <code>{"kind": "text", "comments": [...]}</code>:
+</p>
+<table>
+  <thead><tr><th><code>action</code></th><th>Fields</th><th>Effect</th></tr></thead>
+  <tbody>
+    <tr><td><code>add</code></td><td><code>text</code></td><td>Append a non-empty comment.</td></tr>
+    <tr><td><code>update</code></td><td><code>id</code>, <code>text</code></td><td>Replace one comment's text.</td></tr>
+    <tr><td><code>remove_id</code></td><td><code>id</code></td><td>Delete one comment.</td></tr>
+  </tbody>
+</table>
+<pre><code>curl -X POST 'http://127.0.0.1:8000/api/comments?path=%2Fnotes.txt' \
+  -H 'Content-Type: application/json' \
+  -d '{"action":"add","text":"Overall note on this file"}'</code></pre>
 
 <h3>Errors</h3>
 <p>
@@ -205,8 +251,10 @@ inline constexpr std::string_view image_api_docs =
 <table>
   <thead><tr><th>Method</th><th>Endpoint</th><th>What it does</th></tr></thead>
   <tbody>
-    <tr><td><code>GET</code></td><td><code>/api/annotations/image?path=%2Fphoto.png</code></td><td>Read annotations in paint order.</td></tr>
+    <tr><td><code>GET</code></td><td><code>/api/annotations/image?path=%2Fphoto.png</code></td><td>Read annotations in paint order and image comments.</td></tr>
     <tr><td><code>POST</code></td><td><code>/api/annotations/image?path=%2Fphoto.png</code></td><td>Add, modify, or remove shapes and notes.</td></tr>
+    <tr><td><code>GET</code></td><td><code>/api/comments?path=%2Fphoto.png</code></td><td>Read image-level comments.</td></tr>
+    <tr><td><code>POST</code></td><td><code>/api/comments?path=%2Fphoto.png</code></td><td>Add, modify, or delete image-level comments.</td></tr>
   </tbody>
 </table>
 
@@ -222,7 +270,10 @@ inline constexpr std::string_view image_api_docs =
                  {"id": "e5f6a7b8-…", "type": "popup_note",
                   "x": 300, "y": 150, "text": "Inspect this region",
                   "created_at": "2026-11-23T13:01:00Z",
-                  "updated_at": "2026-11-23T13:01:00Z"}]}</code></pre>
+                  "updated_at": "2026-11-23T13:01:00Z"}],
+ "comments": [{"id": "9f1c2b3a-…", "text": "Check exposure across the frame",
+               "created_at": "2026-12-02T12:00:00Z",
+               "updated_at": "2026-12-02T12:00:00Z"}]}</code></pre>
 
 <h3>Writing</h3>
 <p>
@@ -263,6 +314,24 @@ curl -X POST 'http://127.0.0.1:8000/api/annotations/image?path=%2Fphoto.png' \
   and <code>add_freehand</code> takes <code>points</code>; each takes the same
   <code>line_color</code> and <code>line_width</code>.
 </p>
+
+<h3>Comments</h3>
+<p>
+  <code>/api/comments?path=%2Fphoto.png</code> reads and edits the image's
+  <code>comments</code> list (not anchored to a pixel), answering
+  <code>{"kind": "image", "comments": [...]}</code>:
+</p>
+<table>
+  <thead><tr><th><code>action</code></th><th>Fields</th><th>Effect</th></tr></thead>
+  <tbody>
+    <tr><td><code>add</code></td><td><code>text</code></td><td>Append a non-empty comment.</td></tr>
+    <tr><td><code>update</code></td><td><code>id</code>, <code>text</code></td><td>Replace one comment's text.</td></tr>
+    <tr><td><code>remove_id</code></td><td><code>id</code></td><td>Delete one comment.</td></tr>
+  </tbody>
+</table>
+<pre><code>curl -X POST 'http://127.0.0.1:8000/api/comments?path=%2Fphoto.png' \
+  -H 'Content-Type: application/json' \
+  -d '{"action":"add","text":"Check exposure across the frame"}'</code></pre>
 
 <h3>Errors</h3>
 <p>
