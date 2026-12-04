@@ -150,12 +150,28 @@ inline constexpr std::string_view text_api_docs =
 <table>
   <thead><tr><th>Method</th><th>Endpoint</th><th>What it does</th></tr></thead>
   <tbody>
+    <tr><td><code>GET</code></td><td><code>/api/text?path=%2Fnotes.txt</code></td><td>Read the file's UTF-8 text contents as JSON.</td></tr>
+    <tr><td><code>POST</code></td><td><code>/api/text?path=%2Fnotes.txt</code></td><td>Replace the contents of a UTF-8 text file that has no annotations.</td></tr>
     <tr><td><code>GET</code></td><td><code>/api/annotations/text?path=%2Fnotes.txt</code></td><td>Read highlights and file comments.</td></tr>
     <tr><td><code>POST</code></td><td><code>/api/annotations/text?path=%2Fnotes.txt</code></td><td>Add, remove, or update highlights and highlight notes.</td></tr>
     <tr><td><code>GET</code></td><td><code>/api/comments?path=%2Fnotes.txt</code></td><td>Read file-level comments (no text span).</td></tr>
     <tr><td><code>POST</code></td><td><code>/api/comments?path=%2Fnotes.txt</code></td><td>Add, modify, or delete file-level comments.</td></tr>
   </tbody>
 </table>
+
+<h3>Editing text contents</h3>
+<p>
+  When a UTF-8 text file has no highlights (<code>annotations</code> is empty),
+  <code>POST /api/text?path=%2Fnotes.txt</code> atomically replaces its text
+  contents while preserving file permissions and any file-level
+  <code>comments</code>. If the file has any highlights, the server answers
+  <code>409 Conflict</code>.
+</p>
+<pre><code>curl 'http://127.0.0.1:8000/api/text?path=%2Fnotes.txt'
+
+curl -X POST 'http://127.0.0.1:8000/api/text?path=%2Fnotes.txt' \
+  -H 'Content-Type: application/json' \
+  -d '{"text":"Updated file contents\n"}'</code></pre>
 
 <h3>Reading</h3>
 <pre><code>curl 'http://127.0.0.1:8000/api/annotations/text?path=%2Fnotes.txt'
@@ -221,9 +237,10 @@ curl -X POST 'http://127.0.0.1:8000/api/annotations/text?path=%2Fnotes.txt' \
 
 <h3>Errors</h3>
 <p>
-  <code>{"error": "message"}</code> with <code>400</code> for a bad action or
-  offset, a non-UTF-8 file, or an unreadable sidecar; <code>404</code> for a
-  missing path; <code>501</code> for other methods.
+  <code>{"error": "message"}</code> with <code>400</code> for a bad action,
+  payload, or offset, a non-UTF-8 file, or an unreadable sidecar;
+  <code>404</code> for a missing path; <code>409</code> when editing a text file
+  that has annotations; <code>501</code> for other methods.
 </p>
 </section>)TXTHTML";
 

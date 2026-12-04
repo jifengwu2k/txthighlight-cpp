@@ -6,9 +6,10 @@
 namespace txthighlight::assets {
 
 // The UTF-8 text annotation frontend, inlined so the binary is self-contained.
-// It fetches the text file directly, fetches GET /api/annotations/text, and
-// POSTs to /api/annotations/text. The text API reference and its CSS are
-// inserted where the API_DOCS markers are.
+// It fetches the text file directly, fetches GET /api/annotations/text, POSTs
+// highlight edits to /api/annotations/text, and POSTs direct file edits to
+// /api/text when the file has no annotations. The text API reference and its
+// CSS are inserted where the API_DOCS markers are.
 inline constexpr std::string_view text_page =
     R"TXTHTML(<!DOCTYPE html>
 <html lang="en">
@@ -33,6 +34,7 @@ inline constexpr std::string_view text_page =
     }
 
     *, *::before, *::after { box-sizing: border-box; }
+    [hidden] { display: none !important; }
 
     html {
       -webkit-text-size-adjust: 100%;
@@ -87,6 +89,15 @@ inline constexpr std::string_view text_page =
 
     button:hover:not(:disabled) { background: #eaeaef; }
     button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+    button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+      font-weight: 600;
+    }
+
+    button.primary:hover:not(:disabled) { background: #0a5ee0; }
 
     button:disabled {
       background: #f4f4f7;
@@ -181,6 +192,32 @@ inline constexpr std::string_view text_page =
       resize: vertical;
     }
 
+    .editor-wrap {
+      max-width: 68ch;
+      margin: 0 auto;
+      padding: 1.5rem max(1rem, env(safe-area-inset-left)) 2rem
+        max(1rem, env(safe-area-inset-right));
+    }
+
+    textarea#editorBox {
+      width: 100%;
+      min-height: max(20rem, 60vh);
+      padding: 0.875rem 1rem;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background: #fff;
+      color: inherit;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 1rem; /* 16px keeps iOS from zooming on focus */
+      line-height: 1.55;
+      resize: vertical;
+    }
+
+    textarea#editorBox:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
     .dialog-actions {
       display: flex;
       gap: 0.625rem;
@@ -188,14 +225,6 @@ inline constexpr std::string_view text_page =
     }
 
     .dialog-actions button { min-width: 7.5rem; }
-
-    .dialog-actions .primary {
-      background: var(--accent);
-      border-color: var(--accent);
-      color: #fff;
-    }
-
-    .dialog-actions .primary:hover:not(:disabled) { background: #0a5ee0; }
 
     .api-docs-wrap {
       max-width: 68ch;
@@ -243,10 +272,17 @@ inline constexpr std::string_view text_page =
     <button type="button" id="highlightBtn" disabled>Highlight</button>
     <button type="button" id="commentBtn" disabled>Comment</button>
     <button type="button" id="removeBtn" disabled>Remove</button>
+    <button type="button" id="editBtn" hidden disabled>Edit</button>
+    <button type="button" id="saveEditBtn" class="primary" hidden>Save</button>
+    <button type="button" id="cancelEditBtn" hidden>Cancel</button>
     <output id="hint" aria-live="polite"></output>
   </header>
 
   <main id="document"></main>
+
+  <section id="editorSection" class="editor-wrap" aria-label="Edit file contents" hidden>
+    <textarea id="editorBox" aria-label="File contents"></textarea>
+  </section>
 
   <div class="comments-outer">
     <!-- COMMENTS_SECTION -->
@@ -302,6 +338,7 @@ inline constexpr std::string_view text_page =
       'selection_menu_active',
       'highlight_active',
       'comment_dialog',
+      'editing',
     ]);
 
     const Event = createEnum('Event', [
@@ -313,6 +350,10 @@ inline constexpr std::string_view text_page =
       'open_comment_dialog',
       'comment_saved',
       'comment_dialog_closed',
+      'edit_started',
+      'edit_cancelled',
+      'edit_saving_changed',
+      'text_saved',
       'clear_active',
       'annotations_updated',
     ]);
@@ -321,7 +362,10 @@ inline constexpr std::string_view text_page =
 
     const state = {
       mode: Mode.idle,
+      loaded: false,
       text: '',
+      editDraft: '',
+      saving: false,
       annotations: [],
       fileName: '',
       selection: null,
@@ -368,14 +412,20 @@ inline constexpr std::string_view text_page =
     // would turn %E7... into %25E7... and 404 on non-ASCII file names.
     const documentPath = new URLSearchParams(window.location.search).get('path') || '/';
     const documentUrl = documentPath;
+    const textApiPath = `/api/text?path=${encodeURIComponent(documentPath)}`;
     const annotationsApiPath = `/api/annotations/text?path=${encodeURIComponent(documentPath)}`;
 
     const docEl = document.getElementById('document');
+    const editorSectionEl = document.getElementById('editorSection');
+    const editorBoxEl = document.getElementById('editorBox');
     const topMenuEl = document.getElementById('topMenu');
     const hintEl = document.getElementById('hint');
     const highlightBtnEl = document.getElementById('highlightBtn');
     const commentBtnEl = document.getElementById('commentBtn');
     const removeBtnEl = document.getElementById('removeBtn');
+    const editBtnEl = document.getElementById('editBtn');
+    const saveEditBtnEl = document.getElementById('saveEditBtn');
+    const cancelEditBtnEl = document.getElementById('cancelEditBtn');
     const commentModalEl = document.getElementById('commentModal');
     const commentSnippetEl = document.getElementById('commentSnippet');
     const commentBoxEl = document.getElementById('commentBox');
@@ -476,6 +526,11 @@ inline constexpr std::string_view text_page =
     }
 
     function hintText() {
+      if (state.mode === Mode.editing) {
+        return state.saving
+          ? 'Saving file contents…'
+          : 'Editing file contents. Save or cancel when done.';
+      }
       if (state.mode === Mode.comment_dialog) {
         return 'Editing the comment. Save or cancel when done.';
       }
@@ -485,17 +540,38 @@ inline constexpr std::string_view text_page =
       if (state.selection) {
         return 'Text selected. Highlight marks it, Comment marks it and opens a note.';
       }
+      if (state.loaded && state.annotations.length === 0) {
+        return 'Select text to highlight it, or click Edit to modify the file.';
+      }
       return 'Select text to highlight it, or click a highlight to comment on it.';
     }
 
     function renderUI() {
+      const isEditing = state.mode === Mode.editing;
+      const canEdit = state.loaded && state.annotations.length === 0;
       const hasSelection = Boolean(state.selection);
       const hasHighlight = Boolean(state.highlightId && findAnnotationById(state.highlightId));
+
+      highlightBtnEl.hidden = isEditing;
+      commentBtnEl.hidden = isEditing;
+      removeBtnEl.hidden = isEditing;
+      editBtnEl.hidden = isEditing || !canEdit;
+      saveEditBtnEl.hidden = !isEditing;
+      cancelEditBtnEl.hidden = !isEditing;
 
       highlightBtnEl.disabled = !hasSelection;
       commentBtnEl.disabled = !hasSelection && !hasHighlight;
       removeBtnEl.disabled = !hasHighlight;
+      editBtnEl.disabled = !canEdit || state.saving;
+      saveEditBtnEl.disabled = state.saving;
+      cancelEditBtnEl.disabled = state.saving;
+
+      docEl.hidden = isEditing;
+      editorSectionEl.hidden = !isEditing;
+      editorBoxEl.disabled = state.saving;
+
       hintEl.textContent = hintText();
+      syncTopMenuOffset();
 
       if (state.fileName) {
         document.title = state.fileName + ' - Text Highlighter';
@@ -521,7 +597,10 @@ inline constexpr std::string_view text_page =
       assertEnum(Event, event);
       switch (event) {
         case Event.document_loaded:
-          state.text = payload.text || '';
+          state.loaded = true;
+          state.text = payload.text ?? '';
+          state.editDraft = '';
+          state.saving = false;
           state.annotations = payload.annotations || [];
           state.fileName = documentPath.split('/').pop() || '';
           buildOffsetMaps(state.text);
@@ -534,6 +613,9 @@ inline constexpr std::string_view text_page =
           return;
 
         case Event.selection_changed:
+          if (state.mode === Mode.editing) {
+            return;
+          }
           if (payload.selection) {
             setMode(Mode.selection_active);
             state.selection = payload.selection;
@@ -547,6 +629,9 @@ inline constexpr std::string_view text_page =
           return;
 
         case Event.menu_interaction_started:
+          if (state.mode === Mode.editing) {
+            return;
+          }
           if (state.selection || payload.selection) {
             setMode(Mode.selection_menu_active);
             state.selection = state.selection || payload.selection;
@@ -564,7 +649,7 @@ inline constexpr std::string_view text_page =
           return;
 
         case Event.highlight_selected:
-          if (!payload.id) {
+          if (!payload.id || state.mode === Mode.editing) {
             return;
           }
           setMode(Mode.highlight_active);
@@ -576,7 +661,7 @@ inline constexpr std::string_view text_page =
           return;
 
         case Event.open_comment_dialog:
-          if (!payload.id) {
+          if (!payload.id || state.mode === Mode.editing) {
             return;
           }
           setMode(Mode.comment_dialog);
@@ -598,7 +683,51 @@ inline constexpr std::string_view text_page =
           renderUI();
           return;
 
+        case Event.edit_started:
+          if (!state.loaded || state.annotations.length > 0 || state.saving) {
+            return;
+          }
+          setMode(Mode.editing);
+          state.editDraft = state.text;
+          state.selection = null;
+          state.highlightId = null;
+          state.commentTargetId = null;
+          editorBoxEl.value = state.editDraft;
+          renderUI();
+          window.setTimeout(() => editorBoxEl.focus(), 0);
+          return;
+
+        case Event.edit_cancelled:
+          if (state.mode !== Mode.editing || state.saving) {
+            return;
+          }
+          setMode(Mode.idle);
+          state.editDraft = '';
+          renderUI();
+          return;
+
+        case Event.edit_saving_changed:
+          state.saving = Boolean(payload.saving);
+          renderUI();
+          return;
+
+        case Event.text_saved:
+          state.text = payload.text ?? '';
+          state.editDraft = '';
+          state.saving = false;
+          buildOffsetMaps(state.text);
+          setMode(Mode.idle);
+          state.selection = null;
+          state.highlightId = null;
+          state.commentTargetId = null;
+          renderDocument();
+          renderUI();
+          return;
+
         case Event.clear_active:
+          if (state.mode === Mode.editing) {
+            return;
+          }
           setMode(Mode.idle);
           state.selection = null;
           state.highlightId = null;
@@ -609,6 +738,10 @@ inline constexpr std::string_view text_page =
         case Event.annotations_updated:
           state.annotations = payload.annotations || [];
           renderDocument();
+          if (state.mode === Mode.editing) {
+            renderUI();
+            return;
+          }
           if (state.highlightId && !findAnnotationById(state.highlightId)) {
             state.highlightId = null;
             if (state.mode !== Mode.selection_active && state.mode !== Mode.selection_menu_active) {
@@ -644,6 +777,38 @@ inline constexpr std::string_view text_page =
         console.error(error);
         showError(error.message);
         return null;
+      }
+    }
+
+    async function saveEditedText() {
+      if (state.mode !== Mode.editing || state.saving) {
+        return;
+      }
+      transition(Event.edit_saving_changed, { saving: true });
+      try {
+        const response = await fetch(textApiPath, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: state.editDraft }),
+        });
+        const data = await response.json();
+        if (!response.ok) {
+          if (response.status === 409) {
+            try {
+              const refresh = await fetch(annotationsApiPath);
+              if (refresh.ok) {
+                const refreshed = await refresh.json();
+                transition(Event.annotations_updated, { annotations: refreshed.annotations });
+              }
+            } catch {}
+          }
+          throw new Error(data.error || `HTTP ${response.status}`);
+        }
+        transition(Event.text_saved, { text: data.text });
+      } catch (error) {
+        console.error(error);
+        transition(Event.edit_saving_changed, { saving: false });
+        showError(error.message);
       }
     }
 
@@ -738,6 +903,34 @@ inline constexpr std::string_view text_page =
       await mutate({ action: Action.remove_id, id });
     });
 
+    editBtnEl.addEventListener('click', () => {
+      if (!state.loaded || state.annotations.length > 0 || state.saving) return;
+      window.getSelection()?.removeAllRanges();
+      transition(Event.edit_started);
+    });
+
+    saveEditBtnEl.addEventListener('click', () => {
+      saveEditedText();
+    });
+
+    cancelEditBtnEl.addEventListener('click', () => {
+      transition(Event.edit_cancelled);
+    });
+
+    editorBoxEl.addEventListener('input', () => {
+      state.editDraft = editorBoxEl.value;
+    });
+
+    editorBoxEl.addEventListener('keydown', (event) => {
+      if (
+        (event.ctrlKey || event.metaKey) &&
+        (event.key === 's' || event.key === 'S' || event.key === 'Enter')
+      ) {
+        event.preventDefault();
+        saveEditedText();
+      }
+    });
+
     docEl.addEventListener('click', (event) => {
       const highlight = event.target.closest('.highlight');
       if (highlight) {
@@ -750,7 +943,11 @@ inline constexpr std::string_view text_page =
     });
 
     document.addEventListener('selectionchange', () => {
-      if (state.mode === Mode.comment_dialog || document.activeElement === commentBoxEl) {
+      if (
+        state.mode === Mode.editing ||
+        state.mode === Mode.comment_dialog ||
+        document.activeElement === commentBoxEl
+      ) {
         return;
       }
       const selection = getSelectionOffsets();
@@ -763,7 +960,11 @@ inline constexpr std::string_view text_page =
     });
 
     document.addEventListener('pointerup', () => {
-      if (state.mode === Mode.comment_dialog || document.activeElement === commentBoxEl) {
+      if (
+        state.mode === Mode.editing ||
+        state.mode === Mode.comment_dialog ||
+        document.activeElement === commentBoxEl
+      ) {
         return;
       }
       window.setTimeout(() => {
@@ -779,6 +980,13 @@ inline constexpr std::string_view text_page =
         return;
       }
       if (event.key === 'Escape') {
+        if (state.mode === Mode.editing) {
+          if (!state.saving && state.editDraft === state.text) {
+            event.preventDefault();
+            transition(Event.edit_cancelled);
+          }
+          return;
+        }
         window.getSelection()?.removeAllRanges();
         transition(Event.clear_active);
       }

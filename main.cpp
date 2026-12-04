@@ -86,6 +86,7 @@ constexpr int http_internal_server_error = 500;
 
 constexpr const char *server_version = "TextHighlighter/1.2";
 
+constexpr std::string_view text_route = "/api/text";
 constexpr std::string_view text_annotations_route = "/api/annotations/text";
 constexpr std::string_view image_annotations_route = "/api/annotations/image";
 constexpr std::string_view comments_route = "/api/comments";
@@ -1349,8 +1350,21 @@ std::string_view supported_raster_formats() { return "PNG, JPEG, WebP, GIF"; }
 // ---------------------------------------------------------------------------
 
 struct TextDocument {
-    std::string bytes;
+    static constexpr std::string_view kind = "text";
+
+    std::string text;
 };
+
+void to_json(json &output, const TextDocument &document) {
+    output = json{{"kind", TextDocument::kind}, {"text", document.text}};
+}
+
+void from_json(const json &input, TextDocument &document) {
+    if (input.contains("kind") && input.at("kind").get<std::string>() != TextDocument::kind) {
+        throw BadRequestError("Expected a text document");
+    }
+    document.text = input.at("text").get<std::string>();
+}
 
 struct RasterImageDocument {
     RasterFormat format;
@@ -2462,18 +2476,67 @@ public:
         return components ? filesystem_path(*components) : std::nullopt;
     }
 
+    [[nodiscard]] json text_payload(const std::string_view &uri_path) const {
+        const auto text_path = require_existing_file(uri_path);
+        const std::scoped_lock lock(mutex_);
+        const auto document = load_document(storage_, text_path);
+        const auto *text = std::get_if<TextDocument>(&document);
+        if (text == nullptr) {
+            throw BadRequestError("Not a UTF-8 text file: " + text_path.string());
+        }
+        return json(*text);
+    }
+
+    [[nodiscard]] json replace_text(const std::string_view &uri_path, const json &payload) {
+        auto updated = payload.get<TextDocument>();
+        if (!utf8::is_valid(updated.text.begin(), updated.text.end())) {
+            throw BadRequestError("Text must be valid UTF-8");
+        }
+        if (sniff_raster_format(updated.text)) {
+            throw BadRequestError("Text content cannot start with a raster image header");
+        }
+
+        const auto text_path = require_existing_file(uri_path);
+        const std::scoped_lock lock(mutex_);
+        const auto current = load_document(storage_, text_path);
+        const auto *current_text = std::get_if<TextDocument>(&current);
+        if (current_text == nullptr) {
+            throw BadRequestError("Not a UTF-8 text file: " + text_path.string());
+        }
+
+        const auto sidecar = SidecarFile::for_file(storage_, text_path);
+        auto sidecar_document = read_sidecar<TextAnnotationDocument>(text_path, sidecar);
+        const auto active_annotations = normalize_text_annotations(
+            sidecar_document.annotations, codepoint_length(current_text->text));
+        if (!active_annotations.empty()) {
+            throw HttpError(http_conflict, "Cannot edit a text file that has annotations");
+        }
+
+        const auto existing = storage_.status(text_path);
+        TemporaryFile output(storage_, text_path);
+        output.write(updated.text);
+        output.commit(existing.permissions());
+
+        if (!sidecar_document.annotations.empty()) {
+            sidecar_document.annotations.clear();
+            write_sidecar(text_path, sidecar, std::move(sidecar_document));
+        }
+
+        return json(updated);
+    }
+
     [[nodiscard]] json text_annotations_payload(std::string_view uri_path) {
         const auto text_path = require_existing_file(uri_path);
+        std::scoped_lock lock(mutex_);
         const auto document = load_document(storage_, text_path);
         const auto *text = std::get_if<TextDocument>(&document);
         if (text == nullptr) {
             throw BadRequestError("Not a UTF-8 text file: " + text_path.string());
         }
 
-        std::scoped_lock lock(mutex_);
         auto annotations = load_file_sidecar<TextAnnotationDocument>(text_path);
         annotations.annotations = normalize_text_annotations(std::move(annotations.annotations),
-                                                             codepoint_length(text->bytes));
+                                                             codepoint_length(text->text));
         return json(annotations);
     }
 
@@ -2497,14 +2560,14 @@ public:
 
     [[nodiscard]] json mutate_text(std::string_view uri_path, const json &payload) {
         const auto text_path = require_existing_file(uri_path);
+        std::scoped_lock lock(mutex_);
         const auto loaded = load_document(storage_, text_path);
         const auto *text = std::get_if<TextDocument>(&loaded);
         if (text == nullptr) {
             throw BadRequestError("Not a UTF-8 text file: " + text_path.string());
         }
-        const auto text_length = codepoint_length(text->bytes);
+        const auto text_length = codepoint_length(text->text);
 
-        std::scoped_lock lock(mutex_);
         auto document = load_file_sidecar<TextAnnotationDocument>(text_path);
         auto annotations = normalize_text_annotations(std::move(document.annotations), text_length);
 
@@ -2616,7 +2679,7 @@ private:
         }
         const auto loaded = load_document(storage_, *resolved);
         if (const auto *text = std::get_if<TextDocument>(&loaded)) {
-            return TextCommentTarget{*resolved, codepoint_length(text->bytes)};
+            return TextCommentTarget{*resolved, codepoint_length(text->text)};
         }
         return ImageCommentTarget{*resolved};
     }
@@ -2967,8 +3030,8 @@ std::string render_sidecar_note(bool sidecar_writable) {
     return sidecar_writable
                ? "Sidecars are enabled: annotations and comments are saved in "
                  "<code>&lt;file&gt;.json</code> next to each source file and "
-                 "<code>&lt;dir&gt;/.txthighlight.json</code> inside each directory; source "
-                 "files are never modified."
+                 "<code>&lt;dir&gt;/.txthighlight.json</code> inside each directory, "
+                 "leaving source files untouched by annotations."
                : "<strong>Sidecars are read-only (<code>--no-sidecar</code>):</strong> "
                  "existing sidecar <code>.json</code> files are loaded, but new annotations "
                  "and comments are kept in memory only and disappear when this server stops. "
@@ -3115,6 +3178,12 @@ void handle_annotation_view(AppState &state, const std::string &document_path,
 void handle_get(AppState &state, const httplib::Request &request, httplib::Response &response) {
     const auto target = split_request_target(request.target);
     respond(response, [&] {
+        if (target.path == text_route) {
+            const auto document_path = first_query_value(target.query, "path").value_or("/");
+            send_json(response, state.text_payload(document_path));
+            return;
+        }
+
         if (target.path == text_annotations_route) {
             const auto document_path = first_query_value(target.query, "path").value_or("/");
             send_json(response, state.text_annotations_payload(document_path));
@@ -3223,21 +3292,26 @@ void handle_post(AppState &state, const httplib::Request &request, httplib::Resp
                  const httplib::ContentReader &content_reader) {
     const auto target = split_request_target(request.target);
     respond(response, [&] {
+        const bool is_text_content = target.path == text_route;
         const bool is_text = target.path == text_annotations_route;
         const bool is_image = target.path == image_annotations_route;
         const bool is_comments = target.path == comments_route;
-        if (!is_text && !is_image && !is_comments) {
+        if (!is_text_content && !is_text && !is_image && !is_comments) {
             handle_upload(state, target, request, response, content_reader);
             return;
         }
 
         if (request.is_multipart_form_data()) {
             throw BadRequestError(
-                "Annotation and comment requests must be JSON, not multipart/form-data");
+                "API requests must be JSON, not multipart/form-data");
         }
 
         const auto document_path = first_query_value(target.query, "path").value_or("/");
         const auto payload = parse_annotation_payload(read_annotation_body(content_reader));
+        if (is_text_content) {
+            send_json(response, state.replace_text(document_path, payload));
+            return;
+        }
         if (is_comments) {
             send_json(response, state.mutate_comments(document_path, payload));
             return;
@@ -3270,8 +3344,9 @@ void handle_mkcol(const AppState &state, const httplib::Request &request,
             throw BadRequestError("Invalid directory path: " + target.path);
 
         const auto uri = uri_path_from_components(*components);
-        if (uri == "/" || uri == annotate_route || uri == text_annotations_route ||
-            uri == image_annotations_route || uri == comments_route) {
+        if (uri == "/" || uri == annotate_route || uri == text_route ||
+            uri == text_annotations_route || uri == image_annotations_route ||
+            uri == comments_route) {
             response.set_header("Allow", uri == annotate_route ? "GET, HEAD" : "GET, HEAD, POST");
             throw HttpError(http_method_not_allowed, "Path already exists: " + uri);
         }

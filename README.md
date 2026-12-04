@@ -7,7 +7,8 @@ Annotations and comments live beside their source files (or inside directories)
 in typed JSON sidecars, or in memory under `--no-sidecar`.
 
 - **Text:** select text to highlight it, attach or edit highlight notes, remove
-  highlights, and maintain a list of file-level comments.
+  highlights, directly edit the text contents of files with no annotations, and
+  maintain a list of file-level comments.
 - **Images** (PNG, JPEG, WebP, GIF): rectangles, ellipses, line segments and
   freehand strokes with a chosen colour and width; popup notes; select, delete,
   modify, undo, redo, zoom and pan; plus image-level comments.
@@ -116,7 +117,7 @@ Three HTML pages, each embedding **only** the API reference it needs:
 | Page | Route | Documents |
 |---|---|---|
 | Directory listing | `/`, `/subdir/` | listing, file, upload, directory creation, `/api/comments`, and annotation-view routes |
-| Text annotation | `/annotate?path=%2Fnotes.txt` | `/api/annotations/text` and `/api/comments` |
+| Text annotation | `/annotate?path=%2Fnotes.txt` | `/api/text`, `/api/annotations/text`, and `/api/comments` |
 | Image annotation | `/annotate?path=%2Fphoto.png` | `/api/annotations/image` and `/api/comments` |
 
 The page kind is chosen from the file's **content**, never its name.
@@ -151,8 +152,8 @@ the served root.
 **Errors.** `{"error": "message"}` with `400` (bad JSON, action, field, or file
 kind; unreadable sidecar; malformed multipart upload or upload filename),
 `404` (missing path), `405` (MKCOL target already exists), `409` (MKCOL parent
-is missing), `415` (nonempty MKCOL body), `416` (unsatisfiable `Range`), or
-`500` (filesystem failure).
+is missing, or editing a text file that has annotations), `415` (nonempty MKCOL
+body), `416` (unsatisfiable `Range`), or `500` (filesystem failure).
 
 **Responses.** Every annotation `GET`/`POST` returns the whole sidecar document
 as `{"kind": "text"|"image", "annotations": [...], "comments": [...]}`; every
@@ -212,6 +213,21 @@ response includes a `Location` header pointing to the new directory.
 
 ```bash
 curl -i -X MKCOL 'http://127.0.0.1:8000/subdir/new-folder/'
+```
+
+### Text contents — `/api/text?path=%2Fnotes.txt`
+
+Reads a UTF-8 text file as `{"kind": "text", "text": "..."}`, and atomically
+replaces its contents when the file has no highlights (`annotations` is empty).
+File permissions and file-level `comments` are preserved; if the file has any
+highlights, `POST` answers `409 Conflict`.
+
+```bash
+curl 'http://127.0.0.1:8000/api/text?path=%2Fnotes.txt'
+
+curl -X POST 'http://127.0.0.1:8000/api/text?path=%2Fnotes.txt' \
+  -H 'Content-Type: application/json' \
+  -d '{"text":"Updated file contents\n"}'
 ```
 
 ### Text annotations — `/api/annotations/text?path=%2Fnotes.txt`
