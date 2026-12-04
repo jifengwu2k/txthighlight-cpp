@@ -102,7 +102,8 @@ txthighlight --ssh-host files.example.com --ssh-port 2222 \
 
 With `--ssh-host`, supply exactly one of `--ssh-password`, `--ssh-ed25519-key`,
 or `--ssh-rsa-key`. The connection accepts the server's host key without
-consulting known-hosts files. Omitting `PATH` serves the SSH login directory.
+consulting known-hosts files, and automatically reconnects if an SSH/SFTP
+session is closed or reset. Omitting `PATH` serves the SSH login directory.
 A single file opens its annotation view and its parent directory is served at
 `/`.
 

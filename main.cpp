@@ -40,6 +40,7 @@
 #include <vector>
 
 #include <fcntl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -378,6 +379,10 @@ struct SshOptions {
     std::optional<std::string> rsa_key;
 };
 
+struct SftpConnectionLostError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 using SessionHandle = std::unique_ptr<ssh_session_struct, decltype(&ssh_free)>;
 using SftpHandle = std::unique_ptr<sftp_session_struct, decltype(&sftp_free)>;
 using KeyHandle = std::unique_ptr<ssh_key_struct, decltype(&ssh_key_free)>;
@@ -416,7 +421,8 @@ void authenticate_ssh(ssh_session session, const SshOptions &options) {
 class SftpConnection {
 public:
     explicit SftpConnection(const SshOptions &options)
-        : session_(ssh_new(), ssh_free), sftp_(nullptr, sftp_free), max_read_length_(0), mutex_() {
+        : session_(ssh_new(), ssh_free), sftp_(nullptr, sftp_free), max_read_length_(0),
+          broken_(false), mutex_() {
         if (!session_)
             throw std::runtime_error("Cannot allocate SSH session");
         const auto session = session_.get();
@@ -444,6 +450,11 @@ public:
         }
         const auto address = std::format("{}:{}", options.host, options.port);
         check_ssh(ssh_connect(session), session, "Connect to SSH host " + address);
+        const auto socket_fd = ssh_get_fd(session);
+        if (socket_fd >= 0) {
+            const int keepalive = 1;
+            setsockopt(socket_fd, SOL_SOCKET, SO_KEEPALIVE, &keepalive, sizeof(keepalive));
+        }
         authenticate_ssh(session, options);
         sftp_.reset(sftp_new(session));
         if (!sftp_)
@@ -463,14 +474,40 @@ public:
     SftpConnection &operator=(SftpConnection &&) = delete;
 
     ~SftpConnection() {
+        const bool broken = !usable_unlocked();
         sftp_.reset();
-        if (ssh_is_connected(session_.get()))
-            ssh_disconnect(session_.get());
+        if (session_ && ssh_is_connected(session_.get()) != 0) {
+            if (broken) {
+                ssh_silent_disconnect(session_.get());
+            } else {
+                ssh_disconnect(session_.get());
+            }
+        }
     }
 
     [[nodiscard]] bool connected() const {
         const std::scoped_lock lock(mutex_);
-        return ssh_is_connected(session_.get()) != 0;
+        return usable_unlocked();
+    }
+
+    // Must only be called while holding mutex_ (i.e. inside use()).
+    [[nodiscard]] bool usable_unlocked() const {
+        if (broken_)
+            return false;
+        const auto session = session_.get();
+        const auto sftp = sftp_.get();
+        if (!session || !sftp || !sftp->channel)
+            return false;
+        if (ssh_is_connected(session) == 0)
+            return false;
+        if ((ssh_get_status(session) & (SSH_CLOSED | SSH_CLOSED_ERROR)) != 0)
+            return false;
+        if (ssh_get_error_code(session) == SSH_FATAL)
+            return false;
+        if (ssh_channel_is_open(sftp->channel) == 0 || ssh_channel_is_eof(sftp->channel) != 0)
+            return false;
+        const auto sftp_error = sftp_get_error(sftp);
+        return sftp_error != SSH_FX_NO_CONNECTION && sftp_error != SSH_FX_CONNECTION_LOST;
     }
 
     [[nodiscard]] std::size_t max_read_length() const noexcept { return max_read_length_; }
@@ -479,26 +516,103 @@ public:
     // this session, including calls made through its open file handles.
     template <class Operation> decltype(auto) use(Operation &&operation) {
         const std::scoped_lock lock(mutex_);
+        if (!usable_unlocked()) {
+            broken_ = true;
+            throw SftpConnectionLostError("SSH connection lost");
+        }
         return std::forward<Operation>(operation)(sftp_.get());
+    }
+
+    void close_abandoned_file(sftp_file file) noexcept {
+        if (!file)
+            return;
+        const std::scoped_lock lock(mutex_);
+        sftp_close(file);
     }
 
     [[nodiscard]] std::runtime_error error(sftp_session sftp, const std::string_view &operation,
                                            const fs::path &path) const {
-        return std::runtime_error(std::format("{} {}: SFTP status {} ({})", operation,
-                                              path.string(), sftp_get_error(sftp),
-                                              ssh_get_error(session_.get())));
+        return std::runtime_error(format_error(sftp, operation, path));
     }
 
     [[noreturn]] void fail(sftp_session sftp, const std::string_view &operation,
-                           const fs::path &path) const {
-        throw error(sftp, operation, path);
+                           const fs::path &path) {
+        auto message = format_error(sftp, operation, path);
+        if (!usable_unlocked() || sftp_get_error(sftp) == SSH_FX_OK) {
+            broken_ = true;
+            throw SftpConnectionLostError(std::move(message));
+        }
+        throw std::runtime_error(std::move(message));
     }
 
 private:
+    [[nodiscard]] std::string format_error(sftp_session sftp, const std::string_view &operation,
+                                           const fs::path &path) const {
+        return std::format("{} {}: SFTP status {} ({})", operation, path.string(),
+                           sftp_get_error(sftp), ssh_get_error(session_.get()));
+    }
+
     SessionHandle session_;
     SftpHandle sftp_;
     std::size_t max_read_length_;
+    bool broken_;
     mutable std::mutex mutex_;
+};
+
+class SftpClient {
+public:
+    explicit SftpClient(const SshOptions &options) : options_(options), mutex_(), connection_() {
+        if (ssh_init() != SSH_OK)
+            throw std::runtime_error("Cannot initialize libssh");
+    }
+
+    SftpClient(const SftpClient &) = delete;
+    SftpClient &operator=(const SftpClient &) = delete;
+    SftpClient(SftpClient &&) = delete;
+    SftpClient &operator=(SftpClient &&) = delete;
+
+    ~SftpClient() {
+        connection_.reset();
+        ssh_finalize();
+    }
+
+    [[nodiscard]] std::shared_ptr<SftpConnection> connection() const {
+        const std::scoped_lock lock(mutex_);
+        if (!connection_ || !connection_->connected()) {
+            connection_.reset();
+            connection_ = std::make_shared<SftpConnection>(options_);
+        }
+        return connection_;
+    }
+
+    [[nodiscard]] std::shared_ptr<SftpConnection>
+    reconnect(const std::shared_ptr<SftpConnection> &failed) const {
+        const std::scoped_lock lock(mutex_);
+        if (connection_ == failed || (connection_ && !connection_->connected())) {
+            connection_.reset();
+        }
+        if (!connection_) {
+            connection_ = std::make_shared<SftpConnection>(options_);
+        }
+        return connection_;
+    }
+
+    template <class Operation>
+    auto use(Operation &&operation) const
+        -> decltype(operation(std::declval<SftpConnection &>(), nullptr)) {
+        const auto first = connection();
+        try {
+            return first->use([&](sftp_session sftp) { return operation(*first, sftp); });
+        } catch (const SftpConnectionLostError &) {
+            const auto second = reconnect(first);
+            return second->use([&](sftp_session sftp) { return operation(*second, sftp); });
+        }
+    }
+
+private:
+    SshOptions options_;
+    mutable std::mutex mutex_;
+    mutable std::shared_ptr<SftpConnection> connection_;
 };
 
 // ---------------------------------------------------------------------------
@@ -554,27 +668,108 @@ fs::file_status sftp_file_status(const sftp_attributes_struct &attributes) {
 
 class SftpFile {
 public:
-    SftpFile(const std::shared_ptr<SftpConnection> &connection, const fs::path &path, int flags)
-        : connection_(connection), path_(path), file_(connection_->use([&](sftp_session sftp) {
-              const auto file = sftp_open(sftp, path_.c_str(), flags, 0666);
-              if (!file)
-                  connection_->fail(sftp, "Open", path_);
-              return file;
-          })) {}
+    SftpFile(const SftpClient &client, const fs::path &path, int flags)
+        : client_(client), path_(path), flags_(flags), connection_(), file_(nullptr) {
+        open_file();
+    }
 
     SftpFile(const SftpFile &) = delete;
     SftpFile &operator=(const SftpFile &) = delete;
     SftpFile(SftpFile &&other) noexcept
-        : connection_(std::move(other.connection_)), path_(std::move(other.path_)),
-          file_(std::exchange(other.file_, nullptr)) {}
+        : client_(other.client_), path_(std::move(other.path_)), flags_(other.flags_),
+          connection_(std::move(other.connection_)), file_(std::exchange(other.file_, nullptr)) {}
     SftpFile &operator=(SftpFile &&) = delete;
 
-    ~SftpFile() {
-        if (file_)
-            connection_->use([this](sftp_session) { sftp_close(file_); });
-    }
+    ~SftpFile() { abandon_handle(); }
 
     [[nodiscard]] std::uint64_t size() const {
+        try {
+            return size_once();
+        } catch (const SftpConnectionLostError &) {
+            if (!readonly())
+                throw;
+            reopen_readonly();
+            return size_once();
+        }
+    }
+
+    std::size_t read(std::uint64_t offset, const std::span<char> &buffer) {
+        if (buffer.empty())
+            return 0;
+        try {
+            return read_once(offset, buffer);
+        } catch (const SftpConnectionLostError &) {
+            if (!readonly())
+                throw;
+            reopen_readonly();
+            return read_once(offset, buffer);
+        }
+    }
+
+    std::size_t write(const std::string_view &bytes) {
+        if (bytes.empty())
+            return 0;
+        return connection_->use([&](sftp_session sftp) {
+            const auto count = sftp_write(file_, bytes.data(), bytes.size());
+            if (count <= 0)
+                connection_->fail(sftp, "Write", path_);
+            return static_cast<std::size_t>(count);
+        });
+    }
+
+    void close() {
+        if (!file_)
+            return;
+        try {
+            connection_->use([this](sftp_session sftp) {
+                if (sftp_close(std::exchange(file_, nullptr)) != SSH_OK) {
+                    connection_->fail(sftp, "Close", path_);
+                }
+            });
+        } catch (...) {
+            abandon_handle();
+            throw;
+        }
+    }
+
+private:
+    [[nodiscard]] bool readonly() const noexcept { return (flags_ & O_ACCMODE) == O_RDONLY; }
+
+    [[nodiscard]] sftp_file open_handle(SftpConnection &connection) const {
+        return connection.use([this, &connection](sftp_session sftp) {
+            const auto handle = sftp_open(sftp, path_.c_str(), flags_, 0666);
+            if (!handle)
+                connection.fail(sftp, "Open", path_);
+            return handle;
+        });
+    }
+
+    void open_file() {
+        auto first = client_.connection();
+        try {
+            file_ = open_handle(*first);
+            connection_ = std::move(first);
+        } catch (const SftpConnectionLostError &) {
+            auto second = client_.reconnect(first);
+            file_ = open_handle(*second);
+            connection_ = std::move(second);
+        }
+    }
+
+    void abandon_handle() const noexcept {
+        if (file_)
+            connection_->close_abandoned_file(std::exchange(file_, nullptr));
+    }
+
+    void reopen_readonly() const {
+        const auto failed = connection_;
+        abandon_handle();
+        auto refreshed = client_.reconnect(failed);
+        file_ = open_handle(*refreshed);
+        connection_ = std::move(refreshed);
+    }
+
+    [[nodiscard]] std::uint64_t size_once() const {
         return connection_->use([this](sftp_session sftp) {
             const SftpAttributes attributes(sftp_fstat(file_), sftp_attributes_free);
             if (!attributes)
@@ -587,9 +782,7 @@ public:
         });
     }
 
-    std::size_t read(std::uint64_t offset, const std::span<char> &buffer) {
-        if (buffer.empty())
-            return 0;
+    std::size_t read_once(std::uint64_t offset, const std::span<char> &buffer) const {
         return connection_->use([&](sftp_session sftp) {
             if (sftp_seek64(file_, offset) != SSH_OK)
                 connection_->fail(sftp, "Seek", path_);
@@ -621,7 +814,7 @@ public:
             while (!pending.empty()) {
                 auto request = pending.front();
                 pending.pop_front();
-                if (failed && ssh_is_connected(sftp->session) == 0) {
+                if (failed && !connection_->usable_unlocked()) {
                     sftp_aio_free(request.handle);
                     continue;
                 }
@@ -645,60 +838,38 @@ public:
         });
     }
 
-    std::size_t write(const std::string_view &bytes) {
-        return connection_->use([&](sftp_session sftp) {
-            const auto count = sftp_write(file_, bytes.data(), bytes.size());
-            if (count <= 0)
-                connection_->fail(sftp, "Write", path_);
-            return static_cast<std::size_t>(count);
-        });
-    }
-
-    void close() {
-        connection_->use([this](sftp_session sftp) {
-            if (sftp_close(std::exchange(file_, nullptr)) != SSH_OK) {
-                connection_->fail(sftp, "Close", path_);
-            }
-        });
-    }
-
-private:
-    std::shared_ptr<SftpConnection> connection_;
+    const SftpClient &client_;
     fs::path path_;
-    sftp_file file_;
+    int flags_;
+    mutable std::shared_ptr<SftpConnection> connection_;
+    mutable sftp_file file_;
 };
 
 class SshFilesystem {
 public:
-    explicit SshFilesystem(const SshOptions &options) : options_(options), mutex_(), connection_() {
-        if (ssh_init() != SSH_OK)
-            throw std::runtime_error("Cannot initialize libssh");
-    }
+    explicit SshFilesystem(const SshOptions &options) : client_(options) {}
 
     SshFilesystem(const SshFilesystem &) = delete;
     SshFilesystem &operator=(const SshFilesystem &) = delete;
     SshFilesystem(SshFilesystem &&) = delete;
     SshFilesystem &operator=(SshFilesystem &&) = delete;
-
-    ~SshFilesystem() {
-        connection_.reset();
-        ssh_finalize();
-    }
+    ~SshFilesystem() = default;
 
     [[nodiscard]] std::optional<fs::path> canonical(const fs::path &path) const {
-        return use([&](SftpConnection &connection, sftp_session sftp) -> std::optional<fs::path> {
-            const std::unique_ptr<char, decltype(&ssh_string_free_char)> resolved(
-                sftp_canonicalize_path(sftp, path.c_str()), ssh_string_free_char);
-            if (resolved)
-                return fs::path(resolved.get());
-            if (sftp_path_missing(sftp))
-                return std::nullopt;
-            connection.fail(sftp, "Resolve", path);
-        });
+        return client_.use(
+            [&](SftpConnection &connection, sftp_session sftp) -> std::optional<fs::path> {
+                const std::unique_ptr<char, decltype(&ssh_string_free_char)> resolved(
+                    sftp_canonicalize_path(sftp, path.c_str()), ssh_string_free_char);
+                if (resolved)
+                    return fs::path(resolved.get());
+                if (connection.usable_unlocked() && sftp_path_missing(sftp))
+                    return std::nullopt;
+                connection.fail(sftp, "Resolve", path);
+            });
     }
 
     [[nodiscard]] FileInfo stat(const fs::path &path, bool follow) const {
-        return use([&](SftpConnection &connection, sftp_session sftp) {
+        return client_.use([&](SftpConnection &connection, sftp_session sftp) {
             const auto stat_fn = follow ? sftp_stat : sftp_lstat;
             const SftpAttributes attributes(stat_fn(sftp, path.c_str()), sftp_attributes_free);
             if (attributes) {
@@ -708,14 +879,14 @@ public:
                                            : std::nullopt;
                 return FileInfo{file_status, file_size};
             }
-            if (sftp_path_missing(sftp))
+            if (connection.usable_unlocked() && sftp_path_missing(sftp))
                 return FileInfo{fs::file_status(fs::file_type::not_found), std::nullopt};
             connection.fail(sftp, "Stat", path);
         });
     }
 
     [[nodiscard]] std::vector<DirectoryEntry> list(const fs::path &path) const {
-        return use([&](SftpConnection &connection, sftp_session sftp) {
+        return client_.use([&](SftpConnection &connection, sftp_session sftp) {
             std::unique_ptr<sftp_dir_struct, decltype(&sftp_closedir)> directory(
                 sftp_opendir(sftp, path.c_str()), sftp_closedir);
             if (!directory)
@@ -742,13 +913,15 @@ public:
     }
 
     [[nodiscard]] SftpFile open(const fs::path &path, int flags) const {
-        return SftpFile(connection(), path, flags);
+        return SftpFile(client_, path, flags);
     }
 
     [[nodiscard]] bool create_directory(const fs::path &path) const {
-        return use([&](SftpConnection &connection, sftp_session sftp) {
+        return client_.use([&](SftpConnection &connection, sftp_session sftp) {
             if (sftp_mkdir(sftp, path.c_str(), 0777) == SSH_OK)
                 return true;
+            if (!connection.usable_unlocked() || sftp_get_error(sftp) == SSH_FX_OK)
+                connection.fail(sftp, "Create directory", path);
             if (sftp_get_error(sftp) == SSH_FX_FILE_ALREADY_EXISTS)
                 return false;
 
@@ -757,12 +930,14 @@ public:
             const SftpAttributes existing(sftp_lstat(sftp, path.c_str()), sftp_attributes_free);
             if (existing)
                 return false;
+            if (!connection.usable_unlocked() || sftp_get_error(sftp) == SSH_FX_OK)
+                connection.fail(sftp, "Create directory", path);
             throw failure;
         });
     }
 
     void rename(const fs::path &source, const fs::path &destination) const {
-        use([&](SftpConnection &connection, sftp_session sftp) {
+        client_.use([&](SftpConnection &connection, sftp_session sftp) {
             // libssh uses posix-rename@openssh.com when the server offers it.
             if (sftp_rename(sftp, source.c_str(), destination.c_str()) != SSH_OK) {
                 connection.fail(sftp, "Replace", destination);
@@ -771,7 +946,7 @@ public:
     }
 
     void permissions(const fs::path &path, fs::perms mode) const {
-        use([&](SftpConnection &connection, sftp_session sftp) {
+        client_.use([&](SftpConnection &connection, sftp_session sftp) {
             if (sftp_chmod(sftp, path.c_str(), static_cast<mode_t>(mode)) != SSH_OK) {
                 connection.fail(sftp, "Set permissions on", path);
             }
@@ -779,32 +954,16 @@ public:
     }
 
     void remove(const fs::path &path) const {
-        use([&](SftpConnection &connection, sftp_session sftp) {
-            if (sftp_unlink(sftp, path.c_str()) != SSH_OK && !sftp_path_missing(sftp)) {
+        client_.use([&](SftpConnection &connection, sftp_session sftp) {
+            if (sftp_unlink(sftp, path.c_str()) != SSH_OK &&
+                (!connection.usable_unlocked() || !sftp_path_missing(sftp))) {
                 connection.fail(sftp, "Remove", path);
             }
         });
     }
 
 private:
-    [[nodiscard]] std::shared_ptr<SftpConnection> connection() const {
-        const std::scoped_lock lock(mutex_);
-        if (!connection_ || !connection_->connected()) {
-            connection_ = std::make_shared<SftpConnection>(options_);
-        }
-        return connection_;
-    }
-
-    template <class Operation>
-    auto use(Operation &&operation) const
-        -> decltype(operation(std::declval<SftpConnection &>(), nullptr)) {
-        const auto current = connection();
-        return current->use([&](sftp_session sftp) { return operation(*current, sftp); });
-    }
-
-    SshOptions options_;
-    mutable std::mutex mutex_;
-    mutable std::shared_ptr<SftpConnection> connection_;
+    SftpClient client_;
 };
 
 // ---------------------------------------------------------------------------
@@ -1102,6 +1261,22 @@ private:
     std::optional<OpenFile> output_;
     bool committed_;
 };
+
+void write_file_once(const Storage &storage, const fs::path &destination, std::string_view content,
+                     fs::perms mode) {
+    TemporaryFile output(storage, destination);
+    output.write(content);
+    output.commit(mode);
+}
+
+void write_file_atomically(const Storage &storage, const fs::path &destination,
+                           std::string_view content, fs::perms mode = fs::perms::unknown) {
+    try {
+        write_file_once(storage, destination, content, mode);
+    } catch (const SftpConnectionLostError &) {
+        write_file_once(storage, destination, content, mode);
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Raster image inspection
@@ -2403,9 +2578,8 @@ public:
 
     void save(const SidecarDocument &document) const {
         const auto existing = storage_.status(metadata_path_);
-        TemporaryFile output(storage_, metadata_path_);
-        output.write(json(document).dump(2) + "\n");
-        output.commit(existing.permissions());
+        write_file_atomically(storage_, metadata_path_, json(document).dump(2) + "\n",
+                              existing.permissions());
     }
 
 private:
@@ -2513,9 +2687,7 @@ public:
         }
 
         const auto existing = storage_.status(text_path);
-        TemporaryFile output(storage_, text_path);
-        output.write(updated.text);
-        output.commit(existing.permissions());
+        write_file_atomically(storage_, text_path, updated.text, existing.permissions());
 
         if (!sidecar_document.annotations.empty()) {
             sidecar_document.annotations.clear();
